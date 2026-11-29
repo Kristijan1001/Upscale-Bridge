@@ -38,9 +38,24 @@ It uses the presets from **[HyperMPV](https://github.com/Kristijan1001/HyperMPV)
 ## Screenshots
 
 <p align="center">
-  <img src="assets/screenshots/upscale-bridge-pc.png" alt="PC companion — connection settings" width="80%">
+  <img src="assets/screenshots/tablet-player.jpg" alt="The tablet player with the PC-processed stream">
 </p>
+<p align="center"><sub>The tablet player: the picture is rendered on the PC through the processing chain (here <i>General +1</i>), streamed back and decoded in hardware. ±10 s, audio and subtitle tracks, stats, playlist and loop are one tap away.</sub></p>
 
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/tablet-continue.png" alt="Continue on tablet card"></td>
+    <td width="50%"><img src="assets/screenshots/tablet-home.png" alt="Tablet home screen"></td>
+  </tr>
+  <tr>
+    <td><sub><b>Continue on tablet</b> — the app sees what mpv is playing on your PC. One tap pauses the PC and continues on the tablet.</sub></td>
+    <td><sub><b>Home</b> — pairing, your processing chain, and playing a video straight from the tablet.</sub></td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="assets/screenshots/upscale-bridge-pc.png" alt="PC companion — connection settings" width="70%">
+</p>
 <p align="center"><sub>The PC companion lives in the tray. Settings shows the address and pairing code for the tablet, plus the buffering controls.</sub></p>
 
 ## How it works

@@ -286,7 +286,7 @@ class BridgeActivity : Activity() {
         intro.addView(label(if(incoming==null) "Made for the\nbigger picture." else "Ready for\nyour next scene.",if(wide) 43f else 34f,ink,true).apply {
             setLineSpacing(dp(2).toFloat(),1f); typeface=Typeface.create("sans-serif",Typeface.NORMAL)
         }); space(intro,18)
-        intro.addView(label("Your PC does the rendering. Your tablet brings it to life. Play directly from Jellyfin with your own processing chain.",16f,muted).apply { maxWidth=dp(430) }); space(intro,30)
+        intro.addView(label("Your PC does the rendering. Your tablet brings it to life. Play from Jellyfin, continue what mpv is playing on your PC, or send any video from this tablet through your own processing chain.",16f,muted).apply { maxWidth=dp(430) }); space(intro,30)
         val pipeline=LinearLayout(this).apply {
             gravity=Gravity.CENTER_VERTICAL; background=bg(BridgePresentation.panel,22)
             setPadding(dp(18),dp(22),dp(18),dp(22))
@@ -297,7 +297,7 @@ class BridgeActivity : Activity() {
             addView(label(name,13f,ink,true),LinearLayout.LayoutParams(-2,-2).apply { topMargin=dp(12) })
             addView(label(caption,10f,muted),LinearLayout.LayoutParams(-2,-2).apply { topMargin=dp(5) })
         }
-        pipeline.addView(stage("Jellyfin","Your library",BridgePresentation.Symbol.PLAY,muted),LinearLayout.LayoutParams(0,-2,1f))
+        pipeline.addView(stage("Any video","Jellyfin · PC · tablet",BridgePresentation.Symbol.PLAY,muted),LinearLayout.LayoutParams(0,-2,1f))
         pipeline.addView(ImageView(this).apply { setImageDrawable(BridgePresentation.icon(BridgePresentation.Symbol.CHEVRON,BridgePresentation.line)) },LinearLayout.LayoutParams(dp(18),dp(18)))
         pipeline.addView(stage("PC engine","Render & upscale",BridgePresentation.Symbol.PC,BridgePresentation.violet),LinearLayout.LayoutParams(0,-2,1f))
         pipeline.addView(ImageView(this).apply { setImageDrawable(BridgePresentation.icon(BridgePresentation.Symbol.CHEVRON,BridgePresentation.line)) },LinearLayout.LayoutParams(dp(18),dp(18)))
@@ -377,8 +377,15 @@ class BridgeActivity : Activity() {
         statusRow.addView(stateText,LinearLayout.LayoutParams(0,-2,1f)); card.addView(statusRow)
         space(outer,24)
         val foot=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL; orientation=if(resources.configuration.screenWidthDp<540) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL }
-        val help=iconButton("Jellyfin setup",BridgePresentation.Symbol.HELP).apply { background=BridgePresentation.surface(this@BridgeActivity,Color.TRANSPARENT,14,null) }
-        help.setOnClickListener { AlertDialog.Builder(this).setTitle("Play from Jellyfin").setMessage("1. Open Jellyfin settings.\n2. Choose Client settings, then Video player type.\n3. Select External player and use System default.\n4. Choose Upscale Bridge when you play a video.\n\nKeep the PC bridge running. Your playback position returns to Jellyfin when you exit.").setPositiveButton("Got it",null).show() }
+        val help=iconButton("How to play",BridgePresentation.Symbol.HELP).apply { background=BridgePresentation.surface(this@BridgeActivity,Color.TRANSPARENT,14,null) }
+        help.setOnClickListener { AlertDialog.Builder(this).setTitle("Three ways to play").setMessage(
+            "From Jellyfin\n" +
+            "In Jellyfin settings choose Client settings, Video player type, External player. Then pick Upscale Bridge when you play a video. Your position returns to Jellyfin when you exit.\n\n" +
+            "From mpv on your PC\n" +
+            "Start a video in mpv with the Upscale Bridge script (included in HyperMPV). Tap Continue on tablet here. When you leave the player, mpv jumps to the episode and time you stopped at.\n\n" +
+            "From this tablet\n" +
+            "Tap Play a video from this tablet, or use Open with or Share from any app. The PC processes the video and streams it back.\n\n" +
+            "Keep the PC bridge running.").setPositiveButton("Got it",null).show() }
         foot.addView(help,LinearLayout.LayoutParams(if(foot.orientation==LinearLayout.VERTICAL) -1 else -2,dp(50)))
         val local=iconButton("Player settings",BridgePresentation.Symbol.SETTINGS).apply { background=BridgePresentation.surface(this@BridgeActivity,Color.TRANSPARENT,14,null) }
         local.setOnClickListener { startActivity(Intent(this,`is`.xyz.mpv.preferences.PreferenceActivity::class.java)) }
