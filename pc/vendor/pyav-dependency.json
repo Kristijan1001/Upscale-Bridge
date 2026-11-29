@@ -1,0 +1,8 @@
+{
+  "package": "av",
+  "version": "19.0.2",
+  "wheel": "av-19.0.2-cp312-abi3-win_amd64.whl",
+  "bytes": 28150949,
+  "sha256": "3ce5a1d7b916d13c16ac58f1756f0fee4af2d53f02bc1403e18550b50d375a22",
+  "source": "https://pypi.org/pypi/av/19.0.2/json"
+}

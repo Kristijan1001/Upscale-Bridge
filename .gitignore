@@ -1,0 +1,36 @@
+.private/
+__pycache__/
+*.pyc
+*.log
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+research/probe-output/
+research/*.stderr.log
+
+# Local configuration and secrets
+pc/bridge-config.json
+android/.private/
+android/local.properties
+*.jks
+*.keystore
+signing.properties
+
+# Build output and caches
+android/.kotlin/
+android/.build-temp/
+android/vendor/
+android/*.apk
+android/BUILDINFO.json
+android/native-ffmpeg/.private/
+android/native-ffmpeg/build-*/
+android/native-ffmpeg/prefix/
+android/native-ffmpeg/probe-libs/
+android/native-ffmpeg/FFmpeg-*/
+android/native-ffmpeg/dav1d-*/
+android/native-ffmpeg/*.tar.gz
+android/native-ffmpeg/*.zst
+pc/vendor/pyav/
+*.pdb
+*.lnk

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="local_lsfg_title">Tablet frame generation</string>
+    <string name="local_lsfg_summary">LSFG 3.1 on this tablet’s GPU · applies to the next video</string>
+    <string-array name="local_lsfg_entries">
+        <item>Off · original frame rate</item>
+        <item>LSFG 3.1 ×2</item>
+        <item>LSFG 3.1 ×3</item>
+        <item>LSFG 3.1 ×4</item>
+    </string-array>
+    <string-array name="local_lsfg_values">
+        <item>1</item><item>2</item><item>3</item><item>4</item>
+    </string-array>
+</resources>

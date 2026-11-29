@@ -1,0 +1,66 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" android:installLocation="auto">
+  <uses-feature android:name="android.software.leanback" android:required="false" />
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+  <uses-feature android:glEsVersion="0x00020000" />
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+  <application android:allowBackup="false" android:resizeableActivity="true" android:requestLegacyExternalStorage="true" android:preserveLegacyExternalStorage="true" android:supportsRtl="true" android:icon="@drawable/bridge_icon" android:roundIcon="@drawable/bridge_icon" android:banner="@mipmap/ic_banner" android:label="Upscale Bridge" android:appCategory="video" android:localeConfig="@xml/locales_config" android:usesCleartextTraffic="true">
+    <!-- Multi-window support on some devices -->
+    <meta-data android:name="com.samsung.android.sdk.multiwindow.enable" android:value="true" />
+    <meta-data android:name="com.lge.support.SPLIT_WINDOW" android:value="true" />
+    <activity android:name=".MPVActivity" android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize" android:supportsPictureInPicture="true" android:launchMode="standard" android:alwaysRetainTaskState="true" android:autoRemoveFromRecents="true" android:theme="@style/AppTheme" android:exported="false">
+      <!-- Honor the player's explicit orientation controls on API 36 tablets. -->
+      <property android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY" android:value="true" />
+      <!-- Share actions -->
+    </activity>
+    <activity android:name=".MainActivity" android:configChanges="orientation|screenSize" android:theme="@style/FilePickerTheme" android:exported="false">
+    </activity>
+    <activity android:name=".FilePickerActivity" android:configChanges="orientation|screenSize" android:screenOrientation="behind" android:theme="@style/FilePickerThemeSpecial" android:exported="false" />
+    <activity android:name=".preferences.PreferenceActivity" android:theme="@style/AppTheme.Preference" android:parentActivityName=".MainActivity" android:launchMode="singleTop" android:label="@string/title_activity_settings" />
+    <activity android:name=".preferences.AboutActivity" android:theme="@style/AppTheme.Preference" android:parentActivityName=".preferences.PreferenceActivity" android:launchMode="singleTop" android:label="@string/pref_header_about_mpv" />
+    <service android:name=".BackgroundPlaybackService" android:foregroundServiceType="mediaPlayback" android:exported="false" />
+    <receiver android:name=".NotificationButtonReceiver" android:exported="false">
+      <intent-filter>
+        <action android:name="is.xyz.mpv.PLAY_PAUSE" />
+        <action android:name="is.xyz.mpv.ACTION_PREV" />
+        <action android:name="is.xyz.mpv.ACTION_NEXT" />
+      </intent-filter>
+    </receiver>
+    <activity android:name="is.xyz.mpv.bridge.BridgeActivity" android:exported="true" android:theme="@style/BridgeTheme" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="http" />
+        <data android:scheme="https" />
+        <data android:mimeType="video/*" />
+      </intent-filter>
+      <!-- "Open with" from file managers: video files on this tablet, in any
+           container; some managers label .mkv/.ts etc. as octet-stream. -->
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="content" />
+        <data android:scheme="file" />
+        <data android:mimeType="video/*" />
+        <data android:mimeType="application/x-matroska" />
+        <data android:mimeType="application/mp4" />
+        <data android:mimeType="application/octet-stream" />
+      </intent-filter>
+      <!-- "Share" a video file or a link to Upscale Bridge. -->
+      <intent-filter>
+        <action android:name="android.intent.action.SEND" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="video/*" />
+        <data android:mimeType="application/octet-stream" />
+        <data android:mimeType="text/plain" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

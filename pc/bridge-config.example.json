@@ -1,0 +1,18 @@
+{
+  "listen_host": "0.0.0.0",
+  "port": 8765,
+  "jellyfin_base_url": "http://127.0.0.1:8096",
+  "allowed_jellyfin_origins": [
+    "http://127.0.0.1:8096"
+  ],
+  "mpv_root": "C:\\Path\\To\\HyperMPV",
+  "ffmpeg_path": "C:\\Path\\To\\Jellyfin Server\\ffmpeg.exe",
+  "ffprobe_path": "C:\\Path\\To\\Jellyfin Server\\ffprobe.exe",
+  "render_ahead_seconds": 30.0,
+  "paused_buffer_seconds": 30.0,
+  "playback_cache_seconds": 80.0,
+  "cache_retain_bytes": 83886080,
+  "extra": {
+    "mpv_worker_path": "bridge-engine/mpv.exe"
+  }
+}

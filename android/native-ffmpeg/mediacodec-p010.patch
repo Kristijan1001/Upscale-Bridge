@@ -1,0 +1,162 @@
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -53,11 +53,11 @@
+  * Gstreamer copyright notice:
+  *
+  * Copyright (C) 2012, Collabora Ltd.
+- *   Author: Sebastian Dröge <sebastian.droege@collabora.co.uk>
+- *
+- * Copyright (C) 2012, Rafaël Carré <funman@videolanorg>
+- *
+- * Copyright (C) 2015, Sebastian Dröge <sebastian@centricular.com>
++ *   Author: Sebastian DrГ¶ge <sebastian.droege@collabora.co.uk>
++ *
++ * Copyright (C) 2012, RafaГ«l CarrГ© <funman@videolanorg>
++ *
++ * Copyright (C) 2015, Sebastian DrГ¶ge <sebastian@centricular.com>
+  *
+  * Copyright (C) 2014-2015, Collabora Ltd.
+  *   Author: Matthieu Bouron <matthieu.bouron@gcollabora.com>
+@@ -192,6 +192,7 @@
+     COLOR_FormatYUV420Planar                              = 0x13,
+     COLOR_FormatYUV420SemiPlanar                          = 0x15,
+     COLOR_FormatYCbYCr                                    = 0x19,
++    COLOR_FormatYUVP010                                   = 54,
+     COLOR_FormatAndroidOpaque                             = 0x7F000789,
+     COLOR_QCOM_FormatYUV420SemiPlanar                     = 0x7fa30c00,
+     COLOR_QCOM_FormatYUV420SemiPlanar32m                  = 0x7fa30c04,
+@@ -209,6 +210,7 @@
+ 
+     { COLOR_FormatYUV420Planar,                              AV_PIX_FMT_YUV420P },
+     { COLOR_FormatYUV420SemiPlanar,                          AV_PIX_FMT_NV12    },
++    { COLOR_FormatYUVP010,                                  AV_PIX_FMT_P010LE  },
+     { COLOR_QCOM_FormatYUV420SemiPlanar,                     AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar32m,                  AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka, AV_PIX_FMT_NV12    },
+@@ -486,6 +488,11 @@
+             frame->linesize[0], frame->linesize[1], frame->linesize[2]);
+ 
+     switch (s->color_format) {
++    case COLOR_FormatYUVP010:
++        ret = ff_mediacodec_sw_buffer_copy_p010(avctx, s, data, size, info, frame);
++        if (ret < 0)
++            goto done;
++        break;
+     case COLOR_FormatYUV420Planar:
+         ff_mediacodec_sw_buffer_copy_yuv420_planar(avctx, s, data, size, info, frame);
+         break;
+@@ -590,6 +597,8 @@
+     }
+ 
+     AMEDIAFORMAT_GET_INT32(s->color_format, "color-format", 1);
++    if (s->color_format == COLOR_FormatYUVP010 && s->stride < FFALIGN(s->width, 2) * 2)
++        s->stride = FFALIGN(s->width, 2) * 2;
+     avctx->pix_fmt = mcdec_map_color_format(avctx, s, s->color_format);
+     if (avctx->pix_fmt == AV_PIX_FMT_NONE) {
+         av_log(avctx, AV_LOG_ERROR, "Output color format is not supported\n");
+@@ -850,6 +859,16 @@
+         av_assert0(0);
+     if (ret < 0)
+         goto fail;
++
++    /* Preserve Main10 samples in byte-buffer mode. Android otherwise commonly
++     * negotiates an eight-bit flexible output, silently dropping low bits. */
++    if (avctx->codec_type == AVMEDIA_TYPE_VIDEO && !s->surface &&
++        avctx->codec_id == AV_CODEC_ID_HEVC &&
++        avctx->profile == AV_PROFILE_HEVC_MAIN_10) {
++        ff_AMediaFormat_setInt32(format, "color-format", COLOR_FormatYUVP010);
++        ff_AMediaFormat_setInt32(format, "max-input-size", 16 * 1024 * 1024);
++        av_log(avctx, AV_LOG_INFO, "Upscale Bridge: requesting lossless P010 hardware output\n");
++    }
+ 
+     status = ff_AMediaCodec_configure(s->codec, format, s->surface, NULL, 0);
+     if (status < 0) {
+--- a/libavcodec/mediacodec_sw_buffer.c
++++ b/libavcodec/mediacodec_sw_buffer.c
+@@ -36,6 +36,42 @@
+ #define QCOM_TILE_SIZE (QCOM_TILE_WIDTH * QCOM_TILE_HEIGHT)
+ #define QCOM_TILE_GROUP_SIZE (4 * QCOM_TILE_SIZE)
+ 
++/* Android COLOR_FormatYUVP010 stores unsigned ten-bit samples in bits 15:6.
++ * MediaFormat stride is bytes for P010 (unlike the eight-bit cases below).
++ * Copy the original code words with no range, matrix or bit-depth conversion. */
++int ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
++                                    MediaCodecDecContext *s, uint8_t *data,
++                                    size_t size, FFAMediaCodecBufferInfo *info,
++                                    AVFrame *frame)
++{
++    const size_t pitch = s->stride;
++    const size_t slice = s->slice_height;
++    const size_t x = (size_t)s->crop_left * 2;
++    const size_t y = s->crop_top;
++    const size_t maximum_row_bytes = (size_t)FFALIGN(avctx->width, 2) * 2;
++    const size_t offset = info->offset;
++
++    if (info->offset < 0 || s->crop_left < 0 || s->crop_top < 0 ||
++        (s->crop_left & 1) || (s->crop_top & 1) ||
++        avctx->width <= 0 || avctx->height <= 0 ||
++        s->stride <= 0 || s->slice_height <= 0 ||
++        x + maximum_row_bytes > pitch || y + avctx->height > slice)
++        return AVERROR(EINVAL);
++
++    for (int plane = 0; plane < 2; plane++) {
++        const size_t row_bytes = (size_t)(plane ? FFALIGN(avctx->width, 2) : avctx->width) * 2;
++        const size_t height = plane ? (avctx->height + 1) / 2 : avctx->height;
++        const size_t start = offset + (plane ? pitch * slice + (y / 2) * pitch : y * pitch) + x;
++        const size_t end = start + (height - 1) * pitch + row_bytes;
++        if (end > size || row_bytes > frame->linesize[plane])
++            return AVERROR_INVALIDDATA;
++        for (size_t row = 0; row < height; row++)
++            memcpy(frame->data[plane] + row * frame->linesize[plane],
++                   data + start + row * pitch, row_bytes);
++    }
++    return 0;
++}
++
+ /**
+  * The code handling the various YUV color formats is taken from the
+  * GStreamer project.
+@@ -44,11 +80,11 @@
+  * https://cgit.freedesktop.org/gstreamer/gst-plugins-bad/tree/sys/androidmedia/
+  *
+  * Copyright (C) 2012, Collabora Ltd.
+- *   Author: Sebastian Dröge <sebastian.droege@collabora.co.uk>
+- *
+- * Copyright (C) 2012, Rafaël Carré <funman@videolanorg>
+- *
+- * Copyright (C) 2015, Sebastian Dröge <sebastian@centricular.com>
++ *   Author: Sebastian DrГ¶ge <sebastian.droege@collabora.co.uk>
++ *
++ * Copyright (C) 2012, RafaГ«l CarrГ© <funman@videolanorg>
++ *
++ * Copyright (C) 2015, Sebastian DrГ¶ge <sebastian@centricular.com>
+  *
+  * Copyright (C) 2014-2015, Collabora Ltd.
+  *   Author: Matthieu Bouron <matthieu.bouron@gcollabora.com>
+@@ -236,9 +272,9 @@
+  *****************************************************************************
+  * qcom.c : pixel format translation for Qualcomm tiled nv12
+  *****************************************************************************
+- * Copyright © 2012 Rafaël Carré
+- *
+- * Authors: Rafaël Carré <funman@videolanorg>
++ * Copyright В© 2012 RafaГ«l CarrГ©
++ *
++ * Authors: RafaГ«l CarrГ© <funman@videolanorg>
+  *
+  * This program is free software; you can redistribute it and/or modify it
+  * under the terms of the GNU Lesser General Public License as published by
+--- a/libavcodec/mediacodec_sw_buffer.h
++++ b/libavcodec/mediacodec_sw_buffer.h
+@@ -31,6 +31,11 @@
+ #include "mediacodec_wrapper.h"
+ #include "mediacodecdec_common.h"
+ 
++int ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
++                                    MediaCodecDecContext *s, uint8_t *data,
++                                    size_t size, FFAMediaCodecBufferInfo *info,
++                                    AVFrame *frame);
++
+ void ff_mediacodec_sw_buffer_copy_yuv420_planar(AVCodecContext *avctx,
+                                                 MediaCodecDecContext *s,
+                                                 uint8_t *data,

@@ -1,0 +1,27 @@
+.gdb_history
+bin
+libs
+obj
+.gradle/
+.idea/
+.code/
+.kotlin/
+**/*.iml
+.private/
+vendor/
+Upscale Bridge.apk
+Upscale Bridge Candidate*.apk
+build/
+local.properties
+ndk.properties
+native-ffmpeg/FFmpeg-*/
+native-ffmpeg/dav1d-*/
+native-ffmpeg/build-arm64/
+native-ffmpeg/build-dav1d/
+native-ffmpeg/prefix/
+native-ffmpeg/full-libs/
+native-ffmpeg/probe-libs/
+native-ffmpeg/*.tar.gz
+native-ffmpeg/*.tar.zst
+native-ffmpeg/*.log
+*~
