@@ -3,10 +3,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Kristijan1001/Upscale-Bridge/releases/latest"><img src="https://img.shields.io/github/v/release/Kristijan1001/Upscale-Bridge?label=download&style=for-the-badge&color=38bdf8" alt="Download"></a>
-  <img src="https://img.shields.io/badge/PC-Windows%2010%2F11-0c1728?style=for-the-badge" alt="Windows">
-  <img src="https://img.shields.io/badge/tablet-Android-9af4dc?style=for-the-badge&labelColor=0c1728" alt="Android">
-  <a href="https://github.com/Kristijan1001/HyperMPV"><img src="https://img.shields.io/badge/pairs%20with-HyperMPV-d946ef?style=for-the-badge" alt="Pairs with HyperMPV"></a>
+  <a href="https://github.com/Kristijan1001/HyperMPV/releases/latest"><img src="https://img.shields.io/github/v/release/Kristijan1001/HyperMPV?label=HyperMPV&style=for-the-badge&color=d946ef" alt="HyperMPV download"></a>
+  <a href="https://github.com/Kristijan1001/Upscale-Bridge/releases/latest"><img src="https://img.shields.io/github/v/release/Kristijan1001/Upscale-Bridge?label=Upscale%20Bridge%20PC&style=for-the-badge&color=38bdf8" alt="Upscale Bridge PC download"></a>
+  <a href="https://github.com/Kristijan1001/Upscale-Bridge/releases/latest"><img src="https://img.shields.io/badge/Android%20app-APK-9af4dc?style=for-the-badge&labelColor=0c1728" alt="Upscale Bridge Android app"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Kristijan1001/HyperMPV"><b>HyperMPV</b></a> — the player &nbsp;·&nbsp;
+  <a href="https://github.com/Kristijan1001/Upscale-Bridge"><b>Upscale Bridge</b></a> — streams HyperMPV's upscaling to your tablet &nbsp;·&nbsp;
+  <a href="https://github.com/Kristijan1001/Upscale-Bridge/releases/latest"><b>Android app</b></a>
 </p>
 
 <a href="https://buymeacoffee.com/kristijan1001" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" width="160" alt="Buy Me a Coffee"></a>
@@ -148,5 +153,15 @@ It patches FFmpeg's MediaCodec decoder for lossless P010 output (`android/native
 - **LXGW WenKai Mono** — subtitle font (SIL OFL, license next to the font)
 
 Upscale Bridge is released under the **GPL-3.0** (see [`LICENSE`](LICENSE)); bundled third-party parts keep their own licenses.
+
+## More from me
+
+| | |
+|---|---|
+| 🎬 [**HyperMPV**](https://github.com/Kristijan1001/HyperMPV) | mpv, supercharged — AI upscaling, RIFE/LSFG frame generation, debrid streaming, live chat |
+| 📱 [**Upscale Bridge**](https://github.com/Kristijan1001/Upscale-Bridge) | Your PC renders it, your Android tablet plays it — with Continue on tablet from HyperMPV |
+| 🖼️ [**Shoko Cover AI Enhancer**](https://github.com/Kristijan1001/Shoko-Cover-AI-Enhancer) | 4× Real-ESRGAN upscaling of anime covers in Shoko Server |
+| 🌌 [**Jellyfin Nebula Theme**](https://github.com/Kristijan1001/Jellyfin-Nebula-Theme) | Animated purple theme for Jellyfin |
+| 📼 [**Jellyfin VK Videos**](https://github.com/Kristijan1001/Jellyfin-VK-Videos) | Browse and stream VK video playlists in Jellyfin |
 
 <p align="center"><sub>Also by me: <a href="https://github.com/Kristijan1001/HyperMPV"><b>HyperMPV</b></a> — mpv, supercharged.</sub></p>
