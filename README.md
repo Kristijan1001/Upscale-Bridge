@@ -34,7 +34,7 @@ It uses the presets from **[HyperMPV](https://github.com/Kristijan1001/HyperMPV)
 | ➡️ **Continue on tablet** | Watching something in HyperMPV on the PC? Tap one button on the tablet and it continues there — local files, Jellyfin, TorBox / Real-Debrid streams, and the **whole playlist**. When you close the tablet player, the PC switches to the episode and time you stopped at. |
 | 📂 **Play anything from the tablet** | Pick a file, use *Open with* or *Share* from any app — any video file or link — and the PC upscales it for you. |
 | 🧠 **Every HyperMPV preset** | Build a chain in the player: upscaler + shaders + frame generation, reorder, toggle, apply. Changes restart processing at your current position. |
-| 🎞️ **Frame generation** | RIFE x2/x3, or **LSFG x2 / x3 / x4** (Lossless Scaling) generated after every upscaler and shader. |
+| 🎞️ **Frame generation** | RIFE x2/x3, or **LSFG 4 and LSFG 3.1, x2 / x3 / x4** (Lossless Scaling) generated after every upscaler and shader. |
 | ⏩ **Instant skips** | Double-tap ±10 s. If the target is already buffered on the tablet, it jumps there instantly and keeps the buffer. |
 | 🔁 **Self-healing** | Survives seeks, Wi-Fi hiccups and even a PC engine restart — the tablet reconnects and resumes at the same position. |
 | 🎚️ **Two quality modes** | **High quality** — 10-bit HEVC (NVENC P3, CQ 16). **Exact RGB** — a lossless RGB10 carrier, bit-exact to the processed frame. |
@@ -90,7 +90,7 @@ Audio packets are copied untouched. The selected subtitle track (with its fonts)
 | **FFmpeg** | A Vulkan/libplacebo FFmpeg — the one shipped with Jellyfin Server works. |
 | **Tablet** | Android with **HEVC Main10 hardware decoding**. Developed on a Samsung Galaxy Tab S10 Ultra. |
 | **Network** | Same LAN. 5 GHz Wi-Fi or better; Exact RGB needs far more bandwidth than High quality. |
-| **LSFG (optional)** | Your own copy of [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/). Nothing from it is included — the shaders are read from *your* installed `Lossless.dll`. |
+| **LSFG (optional)** | Your own copy of [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/). Nothing from it is included — the shaders are read from *your* installed `Lossless.dll`. LSFG 4 needs Lossless Scaling 3.3 or newer. |
 
 ## Install
 
@@ -128,7 +128,7 @@ python -m unittest discover -s tests -p "test_*.py"
 python -m unittest discover -s tests/service -p "test_*.py"
 ```
 
-Native helpers: `pc/native/lsfg` (LSFG host, CMake + MinGW, `build.ps1`) and `pc/native/vpp_export.cpp`. `tools/` builds the GPU-enabled `bridge-engine/mpv.exe` (see `tools/MPV_GPU_BUILD.md`).
+Native helpers: `pc/native/lsfg` (LSFG host, CMake + MinGW, `build.ps1`; the changes to its upstream projects are in `pc/native/patches`) and `pc/native/vpp_export.cpp`. `tools/` builds the GPU-enabled `bridge-engine/mpv.exe` (see `tools/MPV_GPU_BUILD.md`).
 
 **Android app** — a fork of [mpv-android](https://github.com/mpv-android/mpv-android) (Kotlin). Needs JDK 17 and the Android SDK/NDK:
 

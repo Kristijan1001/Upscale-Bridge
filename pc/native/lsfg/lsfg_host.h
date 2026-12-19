@@ -51,6 +51,18 @@ LSFG_HOST_API LSFGHost* lsfg_host_create(
     float flow_scale, int performance_mode, int pixel_type,
     char* error, size_t error_capacity);
 
+/* Which generation of LSFG to run. Both are read from the same Lossless.dll. */
+enum LSFGHostAlgorithm {
+    LSFG_HOST_LSFG_3_1 = 0,
+    LSFG_HOST_LSFG_4 = 1    /* Lossless Scaling 3.3 or newer; ignores performance_mode */
+};
+
+/* Same as lsfg_host_create, which always uses LSFG 3.1. */
+LSFG_HOST_API LSFGHost* lsfg_host_create_algorithm(
+    const char* dll_path_utf8, int width, int height, int multiplier,
+    float flow_scale, int performance_mode, int pixel_type, int algorithm,
+    char* error, size_t error_capacity);
+
 /* Generate multiplier-1 frames, in increasing temporal order between prev/next.
  * All strides are positive byte strides. Packed rows contain width RGBA pixels;
  * out_phase_stride separates output frames. The alpha channel is not video data.

@@ -17,7 +17,7 @@ local function run(native)
         create_osd_overlay=function()overlays=overlays+1;return{update=function(self)last_ass=self.data end,remove=function()removed=removed+1 end}end,
         set_property=function(name,value) props[name]=value; writes[#writes+1]={name,value}; return true end,
         get_property_native=function(name)
-            if name=='option-info/lsfg-enable' then return native and {type='Flag'} or nil end
+            if name=='option-info/lsfg-enable' or name=='option-info/lsfg-version' then return native and {type='Flag'} or nil end
             return props[name]
         end,
         set_property_native=function(name,value)
@@ -26,6 +26,7 @@ local function run(native)
         command_native=function(cmd) return cmd[2] end,
         osd_message=function() end,
         register_script_message=function(name,callback) handlers[name]=callback end,
+        observe_property=function() end,
         msg={error=function(message) errors[#errors+1]=message end,warn=function()end},
     }
     package.loaded.mp=fake
@@ -52,6 +53,13 @@ local function run(native)
         assert(props.interpolation==false and props['video-sync']=='display-resample')
         handlers['jub-lsfg-mode']('4');settle()
         assert(props['lsfg-multiplier']=='4' and #props.vf==2)
+        assert(props['lsfg-version']=='4','LSFG 4 is not the default')
+        handlers['jub-lsfg-version']('3.1')
+        assert(props['lsfg-version']=='3.1' and props['lsfg-enable']==true and props['lsfg-multiplier']=='4','live switch')
+        handlers['jub-lsfg-version']('nonsense')
+        assert(props['lsfg-version']=='3.1')
+        handlers['jub-lsfg-version']('toggle')
+        assert(props['lsfg-version']=='4')
     else
         assert(#props.vf==3 and props.vf[3].label=='jub_lsfg_3_1')
         handlers['jub-lsfg-compatibility']('3')
@@ -86,6 +94,10 @@ local function run(native)
         assert(last_ass:find('Renderer output 48.0 unique fps',1,true),last_ass)
         assert(last_ass:find('dropped 0',1,true),'cold cumulative drops shown as current errors')
         assert(last_ass:find('mistimed 0',1,true),'cold cumulative mistimes shown as current errors')
+        assert(last_ass:find('LSFG 4  ',1,true),last_ass)
+        props['lsfg-stats'].version='3.1' -- what an older Lossless Scaling falls back to
+        timers[#timers]()
+        assert(last_ass:find('LSFG 3.1  ',1,true) and last_ass:find('no LSFG 4 in this',1,true),last_ass)
         handlers['jub-lsfg-stats']()
         assert(removed==1,'optional status did not close')
     end

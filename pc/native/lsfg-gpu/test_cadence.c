@@ -90,8 +90,60 @@ static void check_exact_cadence(int n, double display_rate)
             assert(seen[i]);
 }
 
+/* Matroska rounds timestamps to whole milliseconds. Walk refreshes of a screen
+ * that shows every source frame for exactly `per_frame` refreshes and check that
+ * the rounding does not reach the cadence: xN keeps one hold, exactN shows each
+ * image for exactly per_frame / n refreshes. */
+static void check_rounded_timestamps(double fps, int per_frame, int multiplier)
+{
+    enum { FRAMES = 400, KNOWN = 4 };
+    static double pts[FRAMES];
+    for (int i = 0; i < FRAMES; i++)
+        pts[i] = floor(i / fps * 1000 + 0.5) / 1000;
+    const double refresh = 1 / (fps * per_frame);
+    const int hold = per_frame / multiplier < 1 ? 1 : per_frame / multiplier;
+    for (int i = 0; i + KNOWN <= FRAMES; i++)
+        assert(mp_lsfg_even_divisor(mp_lsfg_frame_duration(pts + i, KNOWN), refresh, multiplier) == hold);
+    if (per_frame % multiplier)
+        return;
+    int last = -1, run = 0, images = 0;
+    for (int tick = 0; tick < per_frame * (FRAMES - 8); tick++) {
+        double now = tick * refresh;
+        int from = tick / per_frame > 1 ? tick / per_frame - 1 : 0; // what the renderer still holds
+        int pair = from + mp_lsfg_pair_index(pts + from, KNOWN, now + MP_LSFG_PTS_ROUNDING);
+        double d = pts[pair + 1] - pts[pair];
+        int image = pair * multiplier + (int)mp_lsfg_exact_phase(multiplier, now - pts[pair], d);
+        if (image != last) {
+            assert(image == last + 1); // none skipped, none shown twice
+            assert(!images || run == hold);
+            images++;
+            run = 0;
+            last = image;
+        }
+        run++;
+    }
+    assert(images > 100);
+}
+
 int main(void)
 {
+    // 30 fps on 120 Hz, 29.97 on 119.88, 60 on 120, 24 on 144 and 96, 25 on 100.
+    for (int n = 2; n <= 4; n++) {
+        check_rounded_timestamps(30, 4, n);
+        check_rounded_timestamps(30000 / 1001.0, 4, n);
+        check_rounded_timestamps(24, 6, n);
+        check_rounded_timestamps(24000 / 1001.0, 6, n);
+        check_rounded_timestamps(24, 4, n);
+        check_rounded_timestamps(25, 4, n);
+    }
+    check_rounded_timestamps(60, 2, 2);
+    check_rounded_timestamps(60000 / 1001.0, 2, 2);
+    {
+        // Variable frame rate: only frames of the same length are averaged.
+        const double vfr[] = {0, 0.033, 0.083, 0.133};
+        assert(mp_lsfg_frame_duration(vfr, 4) == 0.033);
+        assert(mp_lsfg_frame_duration(vfr, 1) == 0);
+    }
     for (int n = 2; n <= 4; n++) {
         check_exact_cadence(n, 60);
         check_exact_cadence(n, 120);
@@ -171,6 +223,6 @@ int main(void)
     assert(mp_lsfg_temporal_action(true, 100, 101) == 1);
     assert(mp_lsfg_temporal_action(true, 100, 103) == 2);
     assert(mp_lsfg_temporal_action(true, 100, 50) == 2);
-    puts("LSFG production cadence checks passed: exact video-FPS x2/x3/x4 at 60/120/144/165 Hz, even-hold x2/x3/x4 at 120/144/165/60/48 Hz with speed drift, every-refresh 59.94/66/120/144/165 Hz, negative-vsync source boundary, redraw reuse, source-pair history, seeks/drops.");
+    puts("LSFG production cadence checks passed: exact video-FPS x2/x3/x4 at 60/120/144/165 Hz, even-hold x2/x3/x4 at 120/144/165/60/48 Hz with speed drift, every-refresh 59.94/66/120/144/165 Hz, negative-vsync source boundary, redraw reuse, source-pair history, seeks/drops, millisecond timestamps at 24/25/30/60 fps.");
     return 0;
 }

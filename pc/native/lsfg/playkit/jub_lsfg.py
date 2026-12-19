@@ -1,4 +1,4 @@
-"""LSFG 3.1 video-frame interpolation for the existing PlayKit VapourSynth runtime.
+"""LSFG 3.1 / LSFG 4 video-frame interpolation for the existing PlayKit VapourSynth runtime.
 
 The native backend reads shaders from the user's installed Lossless.dll in memory.
 No desktop capture, swapchain hook, subtitle interpolation, or proprietary assets.
@@ -23,7 +23,8 @@ class _Timings(C.Structure):
 
 
 class _Host:
-    def __init__(self, width, height, multiplier, dll_path, flow, performance):
+    def __init__(self, width, height, multiplier, dll_path, flow, performance, version="3.1"):
+        self.version = version
         self.library = C.CDLL(str(Path(__file__).with_name("jub_lsfg_host.dll")))
         p, strides = C.POINTER(C.c_void_p), C.POINTER(C.c_ssize_t)
         self.library.lsfg_host_create.argtypes = [C.c_char_p, C.c_int, C.c_int, C.c_int,
@@ -48,14 +49,24 @@ class _Host:
             self._get_timings.argtypes = [C.c_void_p, C.POINTER(_Timings), C.c_size_t]
             self._get_timings.restype = C.c_int
         self.error = C.create_string_buffer(4096)
-        self.context = self.library.lsfg_host_create(os.fsencode(dll_path), width, height,
-                                                     multiplier, flow, int(performance), 1,
-                                                     self.error, len(self.error))
+        if version == "3.1":
+            self.context = self.library.lsfg_host_create(os.fsencode(dll_path), width, height,
+                                                         multiplier, flow, int(performance), 1,
+                                                         self.error, len(self.error))
+        else:
+            create = getattr(self.library, "lsfg_host_create_algorithm", None)  # ABI 3
+            if create is None:
+                raise vs.Error("LSFG 4: jub_lsfg_host.dll is too old, update it together with this script")
+            create.argtypes = [C.c_char_p, C.c_int, C.c_int, C.c_int, C.c_float, C.c_int, C.c_int,
+                               C.c_int, C.c_char_p, C.c_size_t]
+            create.restype = C.c_void_p
+            self.context = create(os.fsencode(dll_path), width, height, multiplier, flow,
+                                  int(performance), 1, 1, self.error, len(self.error))
         if not self.context:
             self._raise()
 
     def _raise(self):
-        raise vs.Error("LSFG 3.1: " + self.error.value.decode("utf-8", "replace"))
+        raise vs.Error(f"LSFG {self.version}: " + self.error.value.decode("utf-8", "replace"))
 
     def reset(self):
         if not self.library.lsfg_host_reset(self.context, self.error, len(self.error)):
@@ -103,13 +114,17 @@ class _Host:
         self.close()
 
 
-def interpolate(clip, multiplier=2, *, dll_path=None, flow=1.0, performance=False):
+def interpolate(clip, multiplier=2, *, dll_path=None, flow=1.0, performance=False, version="3.1"):
     """Multiply CFR video FPS with real LSFG frames; x1 is an exact bypass.
 
     Float16 RGB staging keeps 10-bit sources above 8-bit precision. Originals are
     retained in their source format. Generated frames are converted back to that
     same format/resolution, including its matrix/range. GPU work follows requests.
+    `version` is "3.1" or "4"; LSFG 4 needs Lossless Scaling 3.3 or newer.
     """
+    version = str(version)
+    if version not in ("3.1", "4"):
+        raise vs.Error("LSFG version must be 3.1 or 4")
     if multiplier == 1:
         return clip
     if multiplier not in (2, 3, 4):
@@ -165,7 +180,7 @@ def interpolate(clip, multiplier=2, *, dll_path=None, flow=1.0, performance=Fals
         continuing = False
         if state["host"] is None:
             state["host"] = _Host(clip.width, clip.height, multiplier,
-                                   dll_path, flow, performance)
+                                   dll_path, flow, performance, version)
         elif state["last"] is not None and q != state["last"] + 1:
             # Seeking/out-of-order requests must never reuse stale motion.
             state["host"].reset()
@@ -193,7 +208,7 @@ def interpolate(clip, multiplier=2, *, dll_path=None, flow=1.0, performance=Fals
     def select(n, f):
         pair, phase = divmod(n, multiplier)
         if f[0].props.get("_Transfer") in (16, 18):
-            raise vs.Error("LSFG 3.1: this video filter currently supports SDR; HDR is not enabled")
+            raise vs.Error(f"LSFG {version}: this video filter currently supports SDR; HDR is not enabled")
         if phase == 0 or pair == clip.num_frames - 1:
             return f[0]
 

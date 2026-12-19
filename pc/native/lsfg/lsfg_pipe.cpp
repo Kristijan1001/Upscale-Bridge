@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * jub_lsfg_pipe: streaming LSFG 3.1 stage for the Upscale Bridge PC worker.
+ * jub_lsfg_pipe: streaming LSFG 3.1 / LSFG 4 stage for the Upscale Bridge PC worker.
  *
  * stdin:  raw yuv420p10le frames (BT.709, limited range, left-sited chroma),
  *         exactly --width x --height, as produced by the worker's libplacebo
@@ -326,6 +326,7 @@ struct Options {
     int width = 0, height = 0, multiplier = 2;
     float flow = 1.0f;
     bool performance = false;
+    int algorithm = LSFG_HOST_LSFG_3_1;
     std::string dll;
 };
 
@@ -347,6 +348,11 @@ Options parse_options() {
             else if (name == "--flow") options.flow = std::stof(value());
             else if (name == "--dll") options.dll = value();
             else if (name == "--performance") options.performance = true;
+            else if (name == "--lsfg") {
+                const std::string version = value();
+                if (version == "4") options.algorithm = LSFG_HOST_LSFG_4;
+                else if (version != "3.1") fatal(1, "--lsfg must be 3.1 or 4");
+            }
             else fatal(1, "unknown option " + name);
         } catch (const std::logic_error&) { fatal(1, "invalid value for " + name); }
     }
@@ -365,9 +371,9 @@ int main() {
     const Layout layout(options.width, options.height);
     const int generated_per_pair = options.multiplier - 1;
     char error[4096] = {};
-    LSFGHost* host = lsfg_host_create(options.dll.c_str(), options.width, options.height, options.multiplier,
-                                      options.flow, options.performance ? 1 : 0, LSFG_HOST_RGBA16F,
-                                      error, sizeof(error));
+    LSFGHost* host = lsfg_host_create_algorithm(options.dll.c_str(), options.width, options.height,
+                                                options.multiplier, options.flow, options.performance ? 1 : 0,
+                                                LSFG_HOST_RGBA16F, options.algorithm, error, sizeof(error));
     if (!host) fatal(2, std::string("LSFG initialization failed: ") + error);
 
     const HANDLE input = GetStdHandle(STD_INPUT_HANDLE), output = GetStdHandle(STD_OUTPUT_HANDLE);

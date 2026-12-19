@@ -238,6 +238,7 @@ struct LSFGHost {
     int width, height, multiplier, bytes_per_component;
     float flow_scale;
     bool performance;
+    lsfgvk::backend::Algorithm algorithm;
     size_t row_bytes, frame_bytes;
     std::mutex mutex;
     bool primed = false;
@@ -274,9 +275,11 @@ struct LSFGHost {
             total += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
     }
 
-    LSFGHost(const char* dll_path, int w, int h, int m, float flow, bool perf, int pixel_type)
+    LSFGHost(const char* dll_path, int w, int h, int m, float flow, bool perf, int pixel_type, int which)
         : width(w), height(h), multiplier(m), bytes_per_component(pixel_type ? 2 : 1),
-          flow_scale(flow), performance(perf), row_bytes(size_t(w) * 4 * bytes_per_component),
+          flow_scale(flow), performance(perf),
+          algorithm(which == LSFG_HOST_LSFG_4 ? lsfgvk::backend::Algorithm::LSFG_4
+                                              : lsfgvk::backend::Algorithm::LSFG_3_1), row_bytes(size_t(w) * 4 * bytes_per_component),
           frame_bytes(row_bytes * size_t(h)) {
         if (!dll_path || !*dll_path) throw std::runtime_error("Lossless.dll path is missing");
         if (w < 64 || h < 64 || w > 16384 || h > 16384)
@@ -286,6 +289,8 @@ struct LSFGHost {
             throw std::runtime_error("LSFG flow scale must be between 0.25 and 1.0");
         if (pixel_type != LSFG_HOST_RGBA8 && pixel_type != LSFG_HOST_RGBA16F)
             throw std::runtime_error("Unsupported LSFG pixel type");
+        if (which != LSFG_HOST_LSFG_3_1 && which != LSFG_HOST_LSFG_4)
+            throw std::runtime_error("Unknown LSFG version");
         if (float(w) * flow < 64 || float(h) * flow < 64)
             throw std::runtime_error("LSFG motion-flow dimensions must be at least 64 pixels");
         const auto path = std::filesystem::u8path(dll_path);
@@ -329,7 +334,7 @@ struct LSFGHost {
         initialize_image_layouts();
         backend = std::make_unique<lsfgvk::backend::Instance>(
             [gpu_name](const std::string& name, std::pair<const std::string&, const std::string&>,
-                       const std::optional<std::string>&) { return name == gpu_name; }, path, false);
+                       const std::optional<std::string>&) { return name == gpu_name; }, path, false, algorithm);
         create_context();
     }
 
@@ -434,15 +439,17 @@ struct LSFGHost {
             resident_next = false;
             if (!primed) {
                 const auto started = stamp();
-                /* Three repeated predecessor frames initialize the complete 3-deep
-                 * optical-flow history. None of these warm-up outputs are exposed. */
+                /* LSFG 3.1: three repeated predecessor frames initialize the complete
+                 * 3-deep optical-flow history. LSFG 4 only looks one frame back, and
+                 * its overlay detector remembers what stands still: repeating a frame
+                 * would teach it that the whole picture is an overlay. None of these
+                 * warm-up outputs are exposed. */
+                const int warmup = algorithm == lsfgvk::backend::Algorithm::LSFG_4 ? 1 : 3;
                 stage_previous(staging(0));
                 submit_staged({{0, 0}, {0, 1}});
-                generate(true);
-                generate(false);
-                generate(false);
+                for (int i = 0; i < warmup; ++i) generate(i == 0);
                 primed = true;
-                timings.warmup_frames += 3;
+                timings.warmup_frames += warmup;
                 elapsed(started, timings.warmup_ns);
                 previous_resident = true;  // both source images now hold `previous`
             }
@@ -612,9 +619,16 @@ extern "C" {
 LSFGHost* lsfg_host_create(const char* dll_path_utf8, int width, int height, int multiplier,
                           float flow_scale, int performance_mode, int pixel_type,
                           char* error, size_t error_capacity) {
+    return lsfg_host_create_algorithm(dll_path_utf8, width, height, multiplier, flow_scale,
+        performance_mode, pixel_type, LSFG_HOST_LSFG_3_1, error, error_capacity);
+}
+
+LSFGHost* lsfg_host_create_algorithm(const char* dll_path_utf8, int width, int height, int multiplier,
+                          float flow_scale, int performance_mode, int pixel_type, int algorithm,
+                          char* error, size_t error_capacity) {
     error_text(error, error_capacity, "");
     try { return new LSFGHost(dll_path_utf8, width, height, multiplier, flow_scale,
-                              performance_mode != 0, pixel_type); }
+                              performance_mode != 0, pixel_type, algorithm); }
     catch (const std::exception& failure) { error_text(error, error_capacity, failure.what()); }
     catch (...) { error_text(error, error_capacity, "Unexpected native LSFG initialization failure"); }
     return nullptr;
@@ -697,7 +711,7 @@ int lsfg_host_reset(LSFGHost* host, char* error, size_t error_capacity) {
 }
 
 void lsfg_host_destroy(LSFGHost* host) { delete host; }
-uint32_t lsfg_host_abi_version(void) { return 2; }
+uint32_t lsfg_host_abi_version(void) { return 3; }
 
 int lsfg_host_get_timings(LSFGHost* host, LSFGHostTimings* timings, size_t timings_capacity) {
     if (!host || !timings || timings_capacity < sizeof(LSFGHostTimings)) return 0;

@@ -1,0 +1,1027 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 229f8aa..3125b4e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ cmake_minimum_required(VERSION 3.10)
+-project(lsfg-vk LANGUAGES CXX)
++project(lsfg-vk LANGUAGES C CXX)
+ include(GNUInstallDirs)
+ 
+ # === READ HERE FOR BUILD OPTIONS ===
+diff --git a/lsfg-vk-backend/CMakeLists.txt b/lsfg-vk-backend/CMakeLists.txt
+index e14fc72..73dd4ad 100644
+--- a/lsfg-vk-backend/CMakeLists.txt
++++ b/lsfg-vk-backend/CMakeLists.txt
+@@ -1,4 +1,10 @@
++set(LSFGVK_SHARED_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../pc/native/lsfg/shared"
++    CACHE PATH "Directory of the shader translation and LSFG 4 graph sources")
++
+ set(BACKEND_SOURCES
++    "${LSFGVK_SHARED_DIR}/lsfg_dxbc.c"
++    "${LSFGVK_SHARED_DIR}/lsfg4_graph.c"
++    "src/lsfg4/lsfg4.cpp"
+     "src/extraction/dll_reader.cpp"
+     "src/extraction/shader_registry.cpp"
+     "src/helpers/limits.cpp"
+@@ -19,7 +25,8 @@ set(BACKEND_SOURCES
+ add_library(lsfg-vk-backend STATIC ${BACKEND_SOURCES})
+ 
+ target_include_directories(lsfg-vk-backend
+-    PUBLIC include)
++    PUBLIC include
++    PRIVATE "${LSFGVK_SHARED_DIR}")
+ 
+ target_link_libraries(lsfg-vk-backend
+     PUBLIC lsfg-vk-common)
+diff --git a/lsfg-vk-backend/include/lsfg-vk-backend/lsfgvk.hpp b/lsfg-vk-backend/include/lsfg-vk-backend/lsfgvk.hpp
+index 60488f8..71fc253 100644
+--- a/lsfg-vk-backend/include/lsfg-vk-backend/lsfgvk.hpp
++++ b/lsfg-vk-backend/include/lsfg-vk-backend/lsfgvk.hpp
+@@ -60,6 +60,12 @@ namespace lsfgvk::backend {
+         ~error() override;
+     };
+ 
++    /// Frame generation algorithm
++    enum class Algorithm {
++        LSFG_3_1,
++        LSFG_4 //!< needs Lossless Scaling 3.3 or newer, has no performance mode
++    };
++
+     /// Function type for picking a device based on its name and IDs
+     using DevicePicker = std::function<bool(
+         const std::string& deviceName,
+@@ -78,13 +84,15 @@ namespace lsfgvk::backend {
+         /// @param devicePicker Function that picks a physical device based on some identifiers.
+         /// @param shaderDllPath Path to the Lossless.dll file to load shaders from.
+         /// @param allowLowPrecision Whether to load low-precision (FP16) shaders if supported.
++        /// @param algorithm Which generation of LSFG every context of this instance uses.
+         ///
+         /// @throws backend::error on failure
+         ///
+         Instance(
+             const DevicePicker& devicePicker,
+             const std::filesystem::path& shaderDllPath,
+-            bool allowLowPrecision
++            bool allowLowPrecision,
++            Algorithm algorithm = Algorithm::LSFG_3_1
+         );
+ 
+         ///
+diff --git a/lsfg-vk-backend/src/extraction/shader_registry.cpp b/lsfg-vk-backend/src/extraction/shader_registry.cpp
+index b9c65e6..e635084 100644
+--- a/lsfg-vk-backend/src/extraction/shader_registry.cpp
++++ b/lsfg-vk-backend/src/extraction/shader_registry.cpp
+@@ -1,12 +1,16 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
+ 
+ #include "shader_registry.hpp"
++#include "lsfg_dxbc.h"
+ #include "lsfg-vk-common/helpers/errors.hpp"
+ #include "lsfg-vk-common/vulkan/shader.hpp"
+ #include "lsfg-vk-common/vulkan/vulkan.hpp"
+ 
+ #include <cstddef>
++#include <array>
+ #include <cstdint>
++#include <cstdlib>
++#include <memory>
+ #include <span>
+ #include <string>
+ #include <unordered_map>
+@@ -17,7 +21,7 @@ using namespace lsfgvk::backend;
+ 
+ namespace {
+     /// get the source code for a shader
+-    const std::vector<uint8_t>& getShaderSource(uint32_t id, bool fp16, bool perf,
++    std::vector<uint8_t> getShaderSource(uint32_t id, bool fp16, bool perf,
+             const std::unordered_map<uint32_t, std::vector<uint8_t>>& resources) {
+         const size_t BASE_OFFSET = 49;
+         const size_t OFFSET_PERF = 23;
+@@ -26,10 +30,25 @@ namespace {
+         auto it = resources.find(BASE_OFFSET + id +
+             (perf ? OFFSET_PERF : 0) +
+             (fp16 ? 0 : OFFSET_FP32));
++        if (it != resources.end() && !lsfg_dxbc_is(it->second.data(), it->second.size()))
++            return it->second;
++
++        // Lossless Scaling 3.3 dropped the Vulkan copies. The Direct3D originals
++        // are still there, under their own ids, with the same slots.
++        it = resources.find(id + (perf ? OFFSET_PERF : 0));
+         if (it == resources.end())
+             throw ls::error("unable to find shader with id: " + std::to_string(id));
+-
+-        return it->second;
++        std::array<char, 160> message{};
++        size_t words{0};
++        const std::unique_ptr<uint32_t, decltype(&std::free)> code{
++            lsfg_dxbc_to_spirv(it->second.data(), it->second.size(), 0,
++                &words, nullptr, message.data(), message.size()),
++            &std::free
++        };
++        if (!code)
++            throw ls::error("unable to translate shader " + std::to_string(id) + ": " + message.data());
++        const auto* bytes = reinterpret_cast<const uint8_t*>(code.get());
++        return { bytes, bytes + words * sizeof(uint32_t) };
+     }
+     /// patch the generate shader
+     void patchGenerateShader(std::vector<uint8_t>& data, bool hdr) {
+diff --git a/lsfg-vk-backend/src/lsfg4/lsfg4.cpp b/lsfg-vk-backend/src/lsfg4/lsfg4.cpp
+new file mode 100644
+index 0000000..a6ffa51
+--- /dev/null
++++ b/lsfg-vk-backend/src/lsfg4/lsfg4.cpp
+@@ -0,0 +1,231 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++
++#include "lsfg4.hpp"
++#include "lsfg_dxbc.h"
++#include "lsfg-vk-common/helpers/errors.hpp"
++
++#include <array>
++#include <cstdlib>
++#include <memory>
++#include <set>
++#include <string>
++
++using namespace lsfgvk;
++using namespace lsfgvk::backend;
++
++namespace {
++    /// image slots a pass does not write, as a bit mask
++    uint32_t unusedOutputs(const lsfg4_pass& pass) {
++        uint32_t mask{0};
++        for (int i = 0; i < pass.num_out; ++i)
++            if (pass.out[i] == LSFG4_NONE) // NOLINT ([]-usage)
++                mask |= 1U << i;
++        return mask;
++    }
++    /// registry key of a shader variant
++    uint64_t variantKey(const lsfg4_pass& pass) {
++        return static_cast<uint64_t>(unusedOutputs(pass)) << 32 | static_cast<uint32_t>(pass.shader);
++    }
++    /// Vulkan format of a graph image
++    VkFormat toFormat(lsfg4_format format) {
++        switch (format) {
++            case LSFG4_R8: return VK_FORMAT_R8_UNORM;
++            case LSFG4_R16F: return VK_FORMAT_R16_SFLOAT;
++            case LSFG4_RG16F: return VK_FORMAT_R16G16_SFLOAT;
++            default: return VK_FORMAT_R8G8B8A8_UNORM;
++        }
++    }
++    /// translate one shader of the DLL
++    ShaderRegistry4::Entry createEntry(const vk::Vulkan& vk, const lsfg4_pass& pass,
++            const std::unordered_map<uint32_t, std::vector<uint8_t>>& resources) {
++        const auto& source = resources.at(static_cast<uint32_t>(pass.shader));
++        std::array<char, 160> message{};
++        lsfg_dxbc_info info{};
++        size_t words{0};
++        const std::unique_ptr<uint32_t, decltype(&std::free)> code{
++            lsfg_dxbc_to_spirv(source.data(), source.size(), unusedOutputs(pass),
++                &words, &info, message.data(), message.size()),
++            &std::free
++        };
++        if (!code)
++            throw ls::error("unable to translate shader " + std::to_string(pass.shader) + ": " + message.data());
++
++        if (info.textures != pass.num_in || info.images != pass.num_out)
++            throw ls::error("shader " + std::to_string(pass.shader) + " is not the one LSFG 4.0 uses");
++
++        const auto* bytes = reinterpret_cast<const uint8_t*>(code.get());
++        return {
++            .shader = vk::Shader(vk, std::vector<uint8_t>(bytes, bytes + words * sizeof(uint32_t)),
++                static_cast<size_t>(info.textures), static_cast<size_t>(info.images),
++                static_cast<size_t>(info.cbuffers), static_cast<size_t>(info.samplers)),
++            .buffers = static_cast<size_t>(info.cbuffers),
++            .samplers = static_cast<size_t>(info.samplers)
++        };
++    }
++    /// build the graph of a context
++    std::unique_ptr<lsfg4_graph> createGraph(VkExtent2D extent, float flow, bool detectUi) {
++        auto graph = std::make_unique<lsfg4_graph>();
++        if (!lsfg4_graph_build(graph.get(), static_cast<int>(extent.width),
++                static_cast<int>(extent.height), flow, detectUi))
++            throw ls::error("the video is too small for LSFG 4 at this motion resolution");
++        return graph;
++    }
++    /// allocate every image of the graph
++    std::vector<vk::Image> createImages(const vk::Vulkan& vk, const lsfg4_graph& graph) {
++        std::vector<vk::Image> images{};
++        images.reserve(static_cast<size_t>(graph.num_images));
++        for (int i = 0; i < graph.num_images; ++i) {
++            const auto& image = graph.images[i]; // NOLINT ([]-usage)
++            images.emplace_back(vk,
++                VkExtent2D{ static_cast<uint32_t>(image.w), static_cast<uint32_t>(image.h) },
++                toFormat(image.format),
++                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
++        }
++        return images;
++    }
++    /// one constant buffer per generated frame
++    std::vector<vk::Buffer> createConstants(const vk::Vulkan& vk, size_t count, float flow) {
++        std::vector<vk::Buffer> buffers{};
++        buffers.reserve(count);
++        for (size_t i = 0; i < count; ++i)
++            buffers.emplace_back(vk, lsfg4_constants{
++                .inverse_flow_scale = 1.0F / flow,
++                .timestamp = static_cast<float>(i + 1) / static_cast<float>(count + 1)
++            });
++        return buffers;
++    }
++    /// descriptor counts for both parities
++    vk::Limits createLimits(const lsfg4_graph& graph, size_t targets) {
++        vk::Limits limits{};
++        const auto add = [&limits](const lsfg4_pass& pass, uint32_t times) {
++            limits.sets += times;
++            limits.uniform_buffers += times;
++            limits.samplers += 2 * times;
++            limits.sampled_images += static_cast<uint32_t>(pass.num_in) * times;
++            limits.storage_images += static_cast<uint32_t>(pass.num_out) * times;
++        };
++        for (const auto& passes : graph.passes)
++            for (int i = 0; i < graph.num_passes; ++i)
++                add(passes[i], 1); // NOLINT ([]-usage)
++        add(graph.generate, static_cast<uint32_t>(2 * targets));
++        return limits;
++    }
++}
++
++ShaderRegistry4::ShaderRegistry4(const std::unordered_map<uint32_t, std::vector<uint8_t>>& resources) {
++    for (uint32_t id = LSFG4_FIRST_SHADER; id < LSFG4_FIRST_SHADER + LSFG4_NUM_SHADERS; ++id) {
++        const auto it = resources.find(id);
++        if (it == resources.end())
++            throw ls::error("this Lossless.dll has no LSFG 4, version 3.3 or newer is needed");
++        this->bytecode.emplace(id, it->second);
++    }
++}
++
++const ShaderRegistry4::Entry& ShaderRegistry4::get(const vk::Vulkan& vk, const lsfg4_pass& pass) const {
++    const uint64_t key = variantKey(pass);
++    auto it = this->entries.find(key);
++    if (it == this->entries.end())
++        it = this->entries.emplace(key, createEntry(vk, pass, this->bytecode)).first;
++    return it->second;
++}
++
++Pipeline4::Pipeline4(const vk::Vulkan& vk, const ShaderRegistry4& shaders,
++        const std::pair<vk::Image, vk::Image>& sources,
++        const std::vector<vk::Image>& targets,
++        VkExtent2D extent, float flow) :
++    graph(createGraph(extent, flow, true)),
++    images(createImages(vk, *graph)),
++    black(vk, VkExtent2D{ 4, 4 }, VK_FORMAT_R8G8B8A8_UNORM,
++        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT),
++    border(vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_COMPARE_OP_NEVER, false),
++    edge(vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_NEVER, false),
++    constants(createConstants(vk, targets.size(), flow)),
++    pool(vk, createLimits(*graph, targets.size())) {
++    for (size_t parity = 0; parity < 2; ++parity) {
++        // A barrier is only needed once a pass touches what an earlier one
++        // wrote, or overwrites what an earlier one still reads.
++        std::set<int> written{}, read{};
++        auto& steps = this->analysis.at(parity);
++        steps.reserve(static_cast<size_t>(this->graph->num_passes));
++        for (int i = 0; i < this->graph->num_passes; ++i) {
++            const auto& pass = this->graph->passes[parity][i]; // NOLINT ([]-usage)
++            bool hazard = i == 0;
++            for (int k = 0; k < pass.num_in; ++k)
++                hazard |= written.contains(pass.in[k]); // NOLINT ([]-usage)
++            for (int k = 0; k < pass.num_out; ++k)
++                if (pass.out[k] >= 0) // NOLINT ([]-usage)
++                    hazard |= written.contains(pass.out[k]) || read.contains(pass.out[k]); // NOLINT
++            if (hazard) {
++                written.clear();
++                read.clear();
++            }
++            for (int k = 0; k < pass.num_in; ++k)
++                if (pass.in[k] >= 0) read.insert(pass.in[k]); // NOLINT ([]-usage)
++            for (int k = 0; k < pass.num_out; ++k)
++                if (pass.out[k] >= 0) written.insert(pass.out[k]); // NOLINT ([]-usage)
++            steps.push_back(createStep(vk, shaders, pass, sources, nullptr,
++                this->constants.front(), parity, hazard));
++        }
++        for (size_t i = 0; i < targets.size(); ++i)
++            this->generate.at(parity).push_back(createStep(vk, shaders, this->graph->generate,
++                sources, &targets.at(i), this->constants.at(i), parity, i == 0));
++    }
++
++    // Nothing but zeros may be visible to the first frame.
++    const vk::CommandBuffer cmd{vk};
++    cmd.begin(vk);
++    for (const auto& image : this->images)
++        cmd.clearNewImage(vk, image);
++    cmd.clearNewImage(vk, this->black);
++    cmd.end(vk);
++    cmd.submit(vk);
++}
++
++Pipeline4::Step Pipeline4::createStep(const vk::Vulkan& vk, const ShaderRegistry4& shaders,
++        const lsfg4_pass& pass, const std::pair<vk::Image, vk::Image>& sources,
++        const vk::Image* target, const vk::Buffer& buffer, size_t parity, bool barrier) const {
++    const auto& newest = parity ? sources.second : sources.first;
++    const auto& older = parity ? sources.first : sources.second;
++    const auto resolve = [&](int id) -> const vk::Image& {
++        switch (id) {
++            case LSFG4_PREVIOUS: return older;
++            case LSFG4_CURRENT: return newest;
++            case LSFG4_TARGET: return *target;
++            case LSFG4_BLACK:
++            case LSFG4_NONE: return this->black; // the shader does not touch this slot
++            default: return this->images.at(static_cast<size_t>(id));
++        }
++    };
++
++    const auto& entry = shaders.get(vk, pass);
++    std::vector<ls::R<const vk::Image>> inputs{};
++    for (int i = 0; i < pass.num_in; ++i)
++        inputs.emplace_back(resolve(pass.in[i])); // NOLINT ([]-usage)
++    std::vector<ls::R<const vk::Image>> outputs{};
++    for (int i = 0; i < pass.num_out; ++i)
++        outputs.emplace_back(resolve(pass.out[i])); // NOLINT ([]-usage)
++    std::vector<ls::R<const vk::Sampler>> samplers{};
++    if (entry.samplers > 0) samplers.emplace_back(this->border);
++    if (entry.samplers > 1) samplers.emplace_back(this->edge);
++    std::vector<ls::R<const vk::Buffer>> buffers{};
++    if (entry.buffers > 0) buffers.emplace_back(buffer);
++
++    return {
++        .shader = &entry.shader,
++        .set = vk::DescriptorSet(vk, this->pool, entry.shader, inputs, outputs, samplers, buffers),
++        .barrier = barrier,
++        .x = static_cast<uint32_t>(pass.groups_x),
++        .y = static_cast<uint32_t>(pass.groups_y)
++    };
++}
++
++void Pipeline4::recordAnalysis(const vk::Vulkan& vk, const vk::CommandBuffer& cmd, size_t frame) const {
++    for (const auto& step : this->analysis.at(frame % 2))
++        cmd.dispatch(vk, *step.shader, step.set, step.barrier, step.x, step.y);
++}
++
++void Pipeline4::recordGenerate(const vk::Vulkan& vk, const vk::CommandBuffer& cmd,
++        size_t frame, size_t index) const {
++    const auto& step = this->generate.at(frame % 2).at(index);
++    cmd.dispatch(vk, *step.shader, step.set, step.barrier, step.x, step.y);
++}
+diff --git a/lsfg-vk-backend/src/lsfg4/lsfg4.hpp b/lsfg-vk-backend/src/lsfg4/lsfg4.hpp
+new file mode 100644
+index 0000000..f395490
+--- /dev/null
++++ b/lsfg-vk-backend/src/lsfg4/lsfg4.hpp
+@@ -0,0 +1,88 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++
++#pragma once
++
++#include "lsfg-vk-common/helpers/pointers.hpp"
++#include "lsfg-vk-common/vulkan/buffer.hpp"
++#include "lsfg-vk-common/vulkan/command_buffer.hpp"
++#include "lsfg-vk-common/vulkan/descriptor_pool.hpp"
++#include "lsfg-vk-common/vulkan/descriptor_set.hpp"
++#include "lsfg-vk-common/vulkan/image.hpp"
++#include "lsfg-vk-common/vulkan/sampler.hpp"
++#include "lsfg-vk-common/vulkan/shader.hpp"
++#include "lsfg-vk-common/vulkan/vulkan.hpp"
++
++#include "lsfg4_graph.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include <vulkan/vulkan_core.h>
++
++namespace lsfgvk::backend {
++
++    /// shaders of LSFG 4, translated from the user's DLL
++    class ShaderRegistry4 {
++    public:
++        /// build the registry
++        /// @param resources map of resource IDs to their binary data
++        /// @throws ls::error if the DLL has no LSFG 4
++        explicit ShaderRegistry4(
++            const std::unordered_map<uint32_t, std::vector<uint8_t>>& resources);
++
++        struct Entry {
++            vk::Shader shader;
++            size_t buffers;
++            size_t samplers;
++        };
++
++        /// get the variant of a shader that writes exactly the outputs of a pass
++        /// (translated on first use, then kept)
++        [[nodiscard]] const Entry& get(const vk::Vulkan& vk, const lsfg4_pass& pass) const;
++    private:
++        std::unordered_map<uint32_t, std::vector<uint8_t>> bytecode;
++        mutable std::unordered_map<uint64_t, Entry> entries;
++    };
++
++    /// the LSFG 4 pass graph with its images, ready to be recorded
++    class Pipeline4 {
++    public:
++        /// @param sources the two source images, written alternately
++        /// @param targets one image per generated frame, in increasing time
++        /// @param flow motion resolution relative to the source, 0.25 to 1
++        Pipeline4(const vk::Vulkan& vk, const ShaderRegistry4& shaders,
++            const std::pair<vk::Image, vk::Image>& sources,
++            const std::vector<vk::Image>& targets,
++            VkExtent2D extent, float flow);
++
++        /// analyse the newest source frame (sources.first when frame is even)
++        void recordAnalysis(const vk::Vulkan& vk, const vk::CommandBuffer& cmd, size_t frame) const;
++        /// write target number index
++        void recordGenerate(const vk::Vulkan& vk, const vk::CommandBuffer& cmd, size_t frame, size_t index) const;
++    private:
++        struct Step {
++            const vk::Shader* shader;
++            vk::DescriptorSet set;
++            bool barrier;
++            uint32_t x, y;
++        };
++        Step createStep(const vk::Vulkan& vk, const ShaderRegistry4& shaders,
++            const lsfg4_pass& pass, const std::pair<vk::Image, vk::Image>& sources,
++            const vk::Image* target, const vk::Buffer& constants, size_t parity, bool barrier) const;
++
++        std::unique_ptr<lsfg4_graph> graph; // large, so not on the stack
++        std::vector<vk::Image> images;
++        vk::Image black;
++        vk::Sampler border, edge;
++        std::vector<vk::Buffer> constants;
++        vk::DescriptorPool pool;
++        std::array<std::vector<Step>, 2> analysis;
++        std::array<std::vector<Step>, 2> generate;
++    };
++
++}
+diff --git a/lsfg-vk-backend/src/lsfgvk.cpp b/lsfg-vk-backend/src/lsfgvk.cpp
+index 457ac2f..6fe8b2a 100644
+--- a/lsfg-vk-backend/src/lsfgvk.cpp
++++ b/lsfg-vk-backend/src/lsfgvk.cpp
+@@ -5,6 +5,7 @@
+ #include "extraction/shader_registry.hpp"
+ #include "helpers/limits.hpp"
+ #include "helpers/utils.hpp"
++#include "lsfg4/lsfg4.hpp"
+ #include "lsfg-vk-common/helpers/errors.hpp"
+ #include "lsfg-vk-common/helpers/pointers.hpp"
+ #include "lsfg-vk-common/vulkan/buffer.hpp"
+@@ -65,14 +66,16 @@ namespace lsfgvk::backend {
+         /// (see lsfg-vk documentation)
+         InstanceImpl(vk::PhysicalDeviceSelector selectPhysicalDevice,
+             const std::filesystem::path& shaderDllPath,
+-            bool allowLowPrecision);
++            bool allowLowPrecision, Algorithm algorithm);
+ 
+         /// get the Vulkan instance
+         /// @return the Vulkan instance
+         [[nodiscard]] const auto& getVulkan() const { return this->vk; }
+         /// get the shader registry
+         /// @return the shader registry
+-        [[nodiscard]] const auto& getShaderRegistry() const { return this->shaders; }
++        [[nodiscard]] const auto& getShaderRegistry() const { return this->shaders.value(); }
++        /// get the shader registry of LSFG 4, if that is the selected algorithm
++        [[nodiscard]] const auto& getShaderRegistry4() const { return this->shaders4; }
+ #ifdef LSFGVK_TESTING_RENDERDOC
+         /// get the RenderDoc API
+         /// @return the RenderDoc API
+@@ -86,7 +89,8 @@ namespace lsfgvk::backend {
+         ~InstanceImpl();
+     private:
+         vk::Vulkan vk;
+-        ShaderRegistry shaders;
++        std::optional<ShaderRegistry> shaders;
++        std::optional<ShaderRegistry4> shaders4;
+ 
+ #ifdef LSFGVK_TESTING_RENDERDOC
+         std::optional<RENDERDOC_API_1_6_0> renderdoc;
+@@ -95,16 +99,50 @@ namespace lsfgvk::backend {
+ 
+     /// context class
+     class ContextImpl {
++    public:
++        ContextImpl() = default;
++        ContextImpl(const ContextImpl&) = delete;
++        ContextImpl& operator=(const ContextImpl&) = delete;
++        ContextImpl(ContextImpl&&) = delete;
++        ContextImpl& operator=(ContextImpl&&) = delete;
++        virtual ~ContextImpl() = default;
++
++        /// schedule frames
++        /// (see lsfg-vk documentation)
++        virtual void scheduleFrames() = 0;
++    };
++
++    /// LSFG 4 context
++    class Context4 final : public ContextImpl {
++    public:
++        Context4(const InstanceImpl& instance,
++            std::pair<ShareHandle, ShareHandle> sourceFds, const std::vector<ShareHandle>& destFds,
++            ShareHandle syncFd, VkExtent2D extent, bool hdr, float flow);
++
++        void scheduleFrames() override;
++    private:
++        ls::R<const vk::Vulkan> vk;
++        std::pair<vk::Image, vk::Image> sourceImages;
++        std::vector<vk::Image> destImages;
++        Pipeline4 pipeline;
++
++        vk::TimelineSemaphore syncSemaphore; // imported
++        std::vector<vk::CommandBuffer> cmdbufs;
++        vk::Fence cmdbufFence;
++        size_t idx{1};
++        size_t fidx{0}; // real frame index
++    };
++
++    /// LSFG 3.1 context
++    class Context31 final : public ContextImpl {
+     public:
+         /// create a context
+         /// (see lsfg-vk documentation)
+-        ContextImpl(const InstanceImpl& instance,
++        Context31(const InstanceImpl& instance,
+             std::pair<ShareHandle, ShareHandle> sourceFds, const std::vector<ShareHandle>& destFds, ShareHandle syncFd,
+             VkExtent2D extent, bool hdr, float flow, bool perf);
+ 
+-        /// schedule frames
+-        /// (see lsfg-vk documentation)
+-        void scheduleFrames();
++        void scheduleFrames() override;
+     private:
+         std::pair<vk::Image, vk::Image> sourceImages;
+         std::vector<vk::Image> destImages;
+@@ -119,6 +157,7 @@ namespace lsfgvk::backend {
+         vk::Fence cmdbufFence;
+ 
+         Ctx ctx;
++        size_t first; //!< first stage to run: small motion images leave out the coarsest level
+ 
+         Mipmaps mipmaps;
+         std::array<Alpha0, 7> alpha0;
+@@ -140,7 +179,7 @@ namespace lsfgvk::backend {
+ Instance::Instance(
+         const DevicePicker& devicePicker,
+         const std::filesystem::path& shaderDllPath,
+-        bool allowLowPrecision) {
++        bool allowLowPrecision, Algorithm algorithm) {
+     const auto selectFunc = [&devicePicker](const vk::VulkanInstanceFuncs funcs,
+             const std::vector<VkPhysicalDevice>& devices) {
+         for (const auto& device : devices) {
+@@ -187,7 +226,7 @@ Instance::Instance(
+     };
+ 
+     this->m_impl = std::make_unique<InstanceImpl>(
+-        selectFunc, shaderDllPath, allowLowPrecision
++        selectFunc, shaderDllPath, allowLowPrecision, algorithm
+     );
+ }
+ 
+@@ -218,17 +257,28 @@ namespace {
+             throw backend::error("Unable to initialize Vulkan", e);
+         }
+     }
+-    /// build a shader registry
+-    ShaderRegistry createShaderRegistry(vk::Vulkan& vk,
+-            const std::filesystem::path& shaderDllPath,
+-            bool allowLowPrecision) {
+-        std::unordered_map<uint32_t, std::vector<uint8_t>> resources{};
+-
++    /// read the shaders of the user's DLL
++    std::unordered_map<uint32_t, std::vector<uint8_t>> readResources(const std::filesystem::path& shaderDllPath) {
+         try {
+-            resources = backend::extractResourcesFromDLL(shaderDllPath);
++            return backend::extractResourcesFromDLL(shaderDllPath);
+         } catch (const std::exception& e) {
+             throw backend::error("Unable to parse Lossless Scaling DLL", e);
+         }
++    }
++    /// build the LSFG 4 shader registry
++    ShaderRegistry4 createShaderRegistry4(const std::filesystem::path& shaderDllPath) {
++        const auto resources = readResources(shaderDllPath);
++        try {
++            return ShaderRegistry4(resources);
++        } catch (const std::exception& e) {
++            throw backend::error("Unable to build shader registry", e);
++        }
++    }
++    /// build a shader registry
++    ShaderRegistry createShaderRegistry(vk::Vulkan& vk,
++            const std::filesystem::path& shaderDllPath,
++            bool allowLowPrecision) {
++        const auto resources = readResources(shaderDllPath);
+ 
+         try {
+             return backend::buildShaderRegistry(
+@@ -263,10 +313,13 @@ namespace {
+ 
+ InstanceImpl::InstanceImpl(vk::PhysicalDeviceSelector selectPhysicalDevice,
+             const std::filesystem::path& shaderDllPath,
+-            bool allowLowPrecision)
+-        : vk(createVulkanInstance(selectPhysicalDevice)),
+-        shaders(createShaderRegistry(this->vk, shaderDllPath,
+-            allowLowPrecision && vk.supportsFP16())) {
++            bool allowLowPrecision, Algorithm algorithm)
++        : vk(createVulkanInstance(selectPhysicalDevice)) {
++    if (algorithm == Algorithm::LSFG_4)
++        this->shaders4.emplace(createShaderRegistry4(shaderDllPath));
++    else
++        this->shaders.emplace(createShaderRegistry(this->vk, shaderDllPath,
++            allowLowPrecision && vk.supportsFP16()));
+ #ifdef LSFGVK_TESTING_RENDERDOC
+     this->renderdoc = loadRenderDocIntegration();
+ #endif
+@@ -277,7 +330,10 @@ Context& Instance::openContext(std::pair<ShareHandle, ShareHandle> sourceFds, co
+         ShareHandle syncFd, uint32_t width, uint32_t height,
+         bool hdr, float flow, bool perf) {
+     const VkExtent2D extent{ width, height };
+-    return *this->m_contexts.emplace_back(std::make_unique<ContextImpl>(*this->m_impl,
++    if (this->m_impl->getShaderRegistry4())
++        return *this->m_contexts.emplace_back(std::make_unique<Context4>(*this->m_impl,
++            sourceFds, destFds, syncFd, extent, hdr, flow)).get();
++    return *this->m_contexts.emplace_back(std::make_unique<Context31>(*this->m_impl,
+         sourceFds, destFds, syncFd,
+         extent, hdr, flow, perf
+     )).get();
+@@ -320,7 +376,9 @@ namespace {
+     vk::Image createBlackImage(const vk::Vulkan& vk) {
+         try {
+             return{vk,
+-                { .width = 4, .height = 4 }
++                { .width = 4, .height = 4 }, VK_FORMAT_R8G8B8A8_UNORM,
++                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++                    VK_IMAGE_USAGE_TRANSFER_DST_BIT
+             };
+         } catch (const std::exception& e) {
+             throw backend::error("Unable to create black image", e);
+@@ -364,14 +422,18 @@ namespace {
+ 
+         try {
+             std::vector<vk::Buffer> constantBuffers{};
+-            constantBuffers.reserve(count);
+-
+-            for (size_t i = 0; i < count; ++i)
+-                constantBuffers.emplace_back(vk,
+-                    backend::getDefaultConstantBuffer(
+-                        i, count, flow
+-                    )
+-                );
++            constantBuffers.reserve(3 * count);
++
++            // The coarsest stage of each network has no earlier result, and the
++            // shaders are told so: one set of buffers for ordinary stages, one
++            // for the first gamma stage, one for the first delta stage.
++            for (size_t kind = 0; kind < 3; ++kind)
++                for (size_t i = 0; i < count; ++i) {
++                    auto constants = backend::getDefaultConstantBuffer(i, count, flow);
++                    constants.firstIter = kind == 1;
++                    constants.firstIterS = kind == 2;
++                    constantBuffers.emplace_back(vk, constants);
++                }
+ 
+             return {
+                 .vk = std::ref(vk),
+@@ -398,7 +460,68 @@ namespace {
+     }
+ }
+ 
+-ContextImpl::ContextImpl(const InstanceImpl& instance,
++namespace {
++    /// build the LSFG 4 pipeline
++    Pipeline4 createPipeline4(const InstanceImpl& instance, const std::pair<vk::Image, vk::Image>& sources,
++            const std::vector<vk::Image>& targets, VkExtent2D extent, float flow) {
++        try {
++            return { instance.getVulkan(), *instance.getShaderRegistry4(), sources, targets, extent, flow };
++        } catch (const std::exception& e) {
++            throw backend::error("Unable to prepare LSFG 4", e);
++        }
++    }
++    /// pixel format of the exchanged images
++    VkFormat frameFormat(bool hdr) {
++        return hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
++    }
++}
++
++Context4::Context4(const InstanceImpl& instance,
++            std::pair<ShareHandle, ShareHandle> sourceFds, const std::vector<ShareHandle>& destFds,
++            ShareHandle syncFd, VkExtent2D extent, bool hdr, float flow) :
++        vk(instance.getVulkan()),
++        sourceImages(importImages(this->vk, sourceFds, extent, frameFormat(hdr))),
++        destImages(importImages(this->vk, destFds, extent, frameFormat(hdr))),
++        // openContext() takes the inverse of the flow scale
++        pipeline(createPipeline4(instance, sourceImages, destImages, extent, 1.0F / flow)),
++        syncSemaphore(importTimelineSemaphore(this->vk, syncFd)),
++        cmdbufs(createCommandBuffers(this->vk, destFds.size() + 1)),
++        cmdbufFence(this->vk) {}
++
++void Context4::scheduleFrames() {
++    // wait for the previous set to complete
++    if (this->fidx && !this->cmdbufFence.wait(this->vk))
++        throw backend::error("Timeout waiting for previous frame to complete");
++    this->cmdbufFence.reset(this->vk);
++
++    // The analysis does not depend on the generated frames' times, so it runs
++    // once. Its submission signals nothing: the next one on the same queue
++    // starts with a barrier that covers it.
++    const auto& prepass = this->cmdbufs.at(0);
++    prepass.begin(this->vk);
++    this->pipeline.recordAnalysis(this->vk, prepass, this->fidx);
++    prepass.end(this->vk);
++    prepass.submit(this->vk,
++        {}, this->syncSemaphore.handle(), this->idx,
++        {}, VK_NULL_HANDLE, 0);
++    this->idx++;
++
++    const size_t count = this->destImages.size();
++    for (size_t i = 0; i < count; ++i) {
++        const auto& cmdbuf = this->cmdbufs.at(i + 1);
++        cmdbuf.begin(this->vk);
++        this->pipeline.recordGenerate(this->vk, cmdbuf, this->fidx, i);
++        cmdbuf.end(this->vk);
++        cmdbuf.submit(this->vk,
++            {}, VK_NULL_HANDLE, 0,
++            {}, this->syncSemaphore.handle(), this->idx + i,
++            i == count - 1 ? this->cmdbufFence.handle() : VK_NULL_HANDLE);
++    }
++    this->idx += count;
++    this->fidx++;
++}
++
++Context31::Context31(const InstanceImpl& instance,
+             std::pair<ShareHandle, ShareHandle> sourceFds, const std::vector<ShareHandle>& destFds, ShareHandle syncFd,
+             VkExtent2D extent, bool hdr, float flow, bool perf) :
+         sourceImages(importImages(instance.getVulkan(), sourceFds,
+@@ -411,6 +534,7 @@ ContextImpl::ContextImpl(const InstanceImpl& instance,
+         cmdbufs(createCommandBuffers(instance.getVulkan(), destFds.size() + 1)),
+         cmdbufFence(instance.getVulkan()),
+         ctx(createCtx(instance, extent, hdr, flow, perf, destFds.size())),
++        first(ctx.flowExtent.height <= 512 ? 1 : 0),
+         mipmaps(ctx, sourceImages),
+         alpha0{
+             Alpha0(ctx, mipmaps.getImages().at(0)),
+@@ -441,22 +565,25 @@ ContextImpl::ContextImpl(const InstanceImpl& instance,
+         pass.delta0.reserve(3);
+         pass.delta1.reserve(3);
+         for (size_t j = 0; j < 7; j++) {
+-            if (j == 0) { // first pass has no prior data
+-                pass.gamma0.emplace_back(ctx, i,
++            // which constants this stage reads, see createCtx()
++            const size_t c = i + (j <= this->first ? 1 : j == 4 ? 2 : 0) * this->destImages.size();
++
++            if (j <= this->first) { // first pass has no prior data
++                pass.gamma0.emplace_back(ctx, c,
+                     this->alpha1.at(6 - j).getImages(),
+                     this->blackImage
+                 );
+-                pass.gamma1.emplace_back(ctx, i,
++                pass.gamma1.emplace_back(ctx, c,
+                     pass.gamma0.at(j).getImages(),
+                     this->blackImage,
+                     this->beta1.getImages().at(5)
+                 );
+             } else { // other passes use prior data
+-                pass.gamma0.emplace_back(ctx, i,
++                pass.gamma0.emplace_back(ctx, c,
+                     this->alpha1.at(6 - j).getImages(),
+                     pass.gamma1.at(j - 1).getImage()
+                 );
+-                pass.gamma1.emplace_back(ctx, i,
++                pass.gamma1.emplace_back(ctx, c,
+                     pass.gamma0.at(j).getImages(),
+                     pass.gamma1.at(j - 1).getImage(),
+                     this->beta1.getImages().at(6 - j)
+@@ -464,12 +591,12 @@ ContextImpl::ContextImpl(const InstanceImpl& instance,
+             }
+ 
+             if (j == 4) { // first special pass has no prior data
+-                pass.delta0.emplace_back(ctx, i,
++                pass.delta0.emplace_back(ctx, c,
+                     this->alpha1.at(6 - j).getImages(),
+                     this->blackImage,
+                     pass.gamma1.at(j - 1).getImage()
+                 );
+-                pass.delta1.emplace_back(ctx, i,
++                pass.delta1.emplace_back(ctx, c,
+                     pass.delta0.at(j - 4).getImages0(),
+                     pass.delta0.at(j - 4).getImages1(),
+                     this->blackImage,
+@@ -477,12 +604,12 @@ ContextImpl::ContextImpl(const InstanceImpl& instance,
+                     this->blackImage
+                 );
+             } else if (j > 4) { // further passes do
+-                pass.delta0.emplace_back(ctx, i,
++                pass.delta0.emplace_back(ctx, c,
+                     this->alpha1.at(6 - j).getImages(),
+                     pass.delta1.at(j - 5).getImage0(),
+                     pass.gamma1.at(j - 1).getImage()
+                 );
+-                pass.delta1.emplace_back(ctx, i,
++                pass.delta1.emplace_back(ctx, c,
+                     pass.delta0.at(j - 4).getImages0(),
+                     pass.delta0.at(j - 4).getImages1(),
+                     pass.delta1.at(j - 5).getImage0(),
+@@ -541,9 +668,15 @@ ContextImpl::ContextImpl(const InstanceImpl& instance,
+         });
+     }
+ 
++    // Upscale Bridge patch: allocation contents are undefined. This texture is a
++    // constant zero input to the first flow-refinement stage on every frame, so
++    // temporal warm-up cannot initialize it for us.
++    const vk::Buffer blackZero{ctx.vk, std::array<uint8_t, 4 * 4 * 4>{},
++        VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+     const vk::CommandBuffer cmdbuf{ctx.vk};
+     cmdbuf.begin(ctx.vk);
+     cmdbuf.insertBarriers(ctx.vk, barriers);
++    cmdbuf.copyBufferToImage(ctx.vk, blackZero, this->blackImage);
+     cmdbuf.end(ctx.vk);
+     cmdbuf.submit(ctx.vk); // wait for completion
+ }
+@@ -572,7 +705,7 @@ void Instance::scheduleFrames(Context& context) { // NOLINT (static)
+ #endif
+ }
+ 
+-void Context::scheduleFrames() {
++void Context31::scheduleFrames() {
+     // wait for previous pre-pass to complete
+     if (this->fidx && !this->cmdbufFence.wait(this->ctx.vk))
+         throw backend::error("Timeout waiting for previous frame to complete");
+@@ -583,7 +716,7 @@ void Context::scheduleFrames() {
+     cmdbuf.begin(ctx.vk);
+ 
+     this->mipmaps.render(ctx.vk, cmdbuf, this->fidx);
+-    for (size_t i = 0; i < 7; ++i) {
++    for (size_t i = this->first; i < 7; ++i) {
+         this->alpha0.at(6 - i).render(ctx.vk, cmdbuf);
+         this->alpha1.at(6 - i).render(ctx.vk, cmdbuf, this->fidx);
+     }
+@@ -604,7 +737,7 @@ void Context::scheduleFrames() {
+         cmdbuf.begin(ctx.vk);
+ 
+         const auto& pass = this->passes.at(i);
+-        for (size_t j = 0; j < 7; j++) {
++        for (size_t j = this->first; j < 7; j++) {
+             pass.gamma0.at(j).render(ctx.vk, cmdbuf, this->fidx);
+             pass.gamma1.at(j).render(ctx.vk, cmdbuf);
+ 
+diff --git a/lsfg-vk-common/include/lsfg-vk-common/vulkan/command_buffer.hpp b/lsfg-vk-common/include/lsfg-vk-common/vulkan/command_buffer.hpp
+index 0129238..f8d8410 100644
+--- a/lsfg-vk-common/include/lsfg-vk-common/vulkan/command_buffer.hpp
++++ b/lsfg-vk-common/include/lsfg-vk-common/vulkan/command_buffer.hpp
+@@ -63,6 +63,14 @@ namespace vk {
+             const std::vector<vk::Barrier>& barriers,
+             uint32_t x, uint32_t y, uint32_t z) const;
+ 
++        /// dispatch a compute shader
++        /// @param barrier whether everything written so far must be visible first
++        void dispatch(const vk::Vulkan& vk, const vk::Shader& shader, const vk::DescriptorSet& set,
++            bool barrier, uint32_t x, uint32_t y) const;
++
++        /// move a fresh image to the general layout and fill it with zeros
++        void clearNewImage(const vk::Vulkan& vk, const vk::Image& image) const;
++
+         /// copy buffer to image
+         /// @param vk the vulkan instance
+         /// @param buffer the source buffer
+diff --git a/lsfg-vk-common/src/vulkan/command_buffer.cpp b/lsfg-vk-common/src/vulkan/command_buffer.cpp
+index cac4732..0573764 100644
+--- a/lsfg-vk-common/src/vulkan/command_buffer.cpp
++++ b/lsfg-vk-common/src/vulkan/command_buffer.cpp
+@@ -102,6 +102,52 @@ void CommandBuffer::dispatch(const vk::Vulkan& vk,
+     vk.df().CmdDispatch(*this->commandBuffer, x, y, z);
+ }
+ 
++void CommandBuffer::dispatch(const vk::Vulkan& vk, const vk::Shader& shader,
++        const vk::DescriptorSet& set, bool barrier, uint32_t x, uint32_t y) const {
++    const VkMemoryBarrier memory{
++        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
++    };
++    if (barrier)
++        vk.df().CmdPipelineBarrier(*this->commandBuffer,
++            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++            0, 1, &memory, 0, VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
++    vk.df().CmdBindPipeline(*this->commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, shader.pipeline());
++    vk.df().CmdBindDescriptorSets(*this->commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
++        shader.pipelinelayout(), 0, 1, &set.handle(), 0, VK_NULL_HANDLE);
++    vk.df().CmdDispatch(*this->commandBuffer, x, y, 1);
++}
++
++void CommandBuffer::clearNewImage(const vk::Vulkan& vk, const vk::Image& image) const {
++    const VkImageSubresourceRange range{
++        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1
++    };
++    VkImageMemoryBarrier barrier{
++        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_NONE,
++        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = image.handle(),
++        .subresourceRange = range
++    };
++    vk.df().CmdPipelineBarrier(*this->commandBuffer,
++        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        0, 0, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, 1, &barrier);
++    const VkClearColorValue zero{};
++    vk.df().CmdClearColorImage(*this->commandBuffer, image.handle(),
++        VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
++    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++    vk.df().CmdPipelineBarrier(*this->commandBuffer,
++        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++        0, 0, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, 1, &barrier);
++}
++
+ void CommandBuffer::blitImage(const vk::Vulkan& vk,
+         const std::vector<vk::Barrier>& preBarriers,
+         std::pair<VkImage, VkImage> images, VkExtent2D extent,
+@@ -191,6 +237,27 @@ void CommandBuffer::copyBufferToImage(const vk::Vulkan& vk,
+         buffer.handle(), image.handle(),
+         VK_IMAGE_LAYOUT_GENERAL, 1, &region
+     );
++
++    // Upscale Bridge patch: make the upload visible to compute reads in later
++    // submissions, including the backend's constant black-image initialization.
++    const VkImageMemoryBarrier ready{
++        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = image.handle(),
++        .subresourceRange = {
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .levelCount = 1,
++            .layerCount = 1
++        }
++    };
++    vk.df().CmdPipelineBarrier(*this->commandBuffer,
++        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++        0, 0, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, 1, &ready);
+ }
+ 
+ void CommandBuffer::end(const vk::Vulkan& vk) const {
+@@ -210,13 +277,15 @@ void CommandBuffer::submit(const vk::Vulkan& vk,
+         waitSemaphores.push_back(waitTimelineSemaphore);
+ 
+     std::vector<uint64_t> waitValues(waitSemaphores.size(), 0);
+-    waitValues.back() = waitValue;
++    if (waitTimelineSemaphore)
++        waitValues.back() = waitValue;
+ 
+     if (signalTimelineSemaphore)
+         signalSemaphores.push_back(signalTimelineSemaphore);
+ 
+     std::vector<uint64_t> signalValues(signalSemaphores.size(), 0);
+-    signalValues.back() = signalValue;
++    if (signalTimelineSemaphore)
++        signalValues.back() = signalValue;
+ 
+     // create submit info
+     const VkTimelineSemaphoreSubmitInfo timelineInfo{
+diff --git a/lsfg-vk-common/src/vulkan/vulkan.cpp b/lsfg-vk-common/src/vulkan/vulkan.cpp
+index 669be60..648a27b 100644
+--- a/lsfg-vk-common/src/vulkan/vulkan.cpp
++++ b/lsfg-vk-common/src/vulkan/vulkan.cpp
+@@ -178,6 +178,23 @@ namespace {
+             VkPhysicalDevice physdev, uint32_t cfi, bool fp16) {
+         VkDevice handle{};
+ 
++        // Upscale Bridge patch: the installed LSFG SPIR-V mipmap/beta shaders
++        // explicitly declare StorageImageExtendedFormats (capability 49).
++        // A supported physical-device feature still must be enabled at creation.
++        VkPhysicalDeviceFeatures2 supportedFeatures{
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
++        };
++        fi.GetPhysicalDeviceFeatures2(physdev, &supportedFeatures);
++        if (!supportedFeatures.features.shaderStorageImageExtendedFormats)
++            throw ls::vulkan_error("LSFG requires shaderStorageImageExtendedFormats");
++        // Shaders translated from Direct3D leave the output format to the image.
++        if (!supportedFeatures.features.shaderStorageImageWriteWithoutFormat)
++            throw ls::vulkan_error("LSFG requires shaderStorageImageWriteWithoutFormat");
++        const VkPhysicalDeviceFeatures requestedFeatures{
++            .shaderStorageImageExtendedFormats = VK_TRUE,
++            .shaderStorageImageWriteWithoutFormat = VK_TRUE
++        };
++
+         const float queuePriority{1.0F}; // highest priority
+         const VkPhysicalDeviceVulkan12Features requestedFeaturesVulkan12{
+             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+@@ -206,7 +223,8 @@ namespace {
+             .queueCreateInfoCount = 1,
+             .pQueueCreateInfos = &requestedQueueInfo,
+             .enabledExtensionCount = static_cast<uint32_t>(requestedExtensions.size()),
+-            .ppEnabledExtensionNames = requestedExtensions.data()
++            .ppEnabledExtensionNames = requestedExtensions.data(),
++            .pEnabledFeatures = &requestedFeatures
+         };
+         auto res = fi.CreateDevice(physdev, &deviceInfo, VK_NULL_HANDLE, &handle);
+         if (res != VK_SUCCESS)

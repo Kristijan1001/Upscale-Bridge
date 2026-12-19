@@ -10,7 +10,7 @@ if(!$VulkanHeaders){$VulkanHeaders=Join-Path $taskProject '.private\toolchains\V
 if(!(Test-Path -LiteralPath $Compiler)){throw 'Provide a portable LLVM-MinGW C++ compiler using -Compiler'}
 if(!(Test-Path -LiteralPath (Join-Path $VulkanHeaders 'vulkan\vulkan.h'))){throw 'Provide Vulkan-Headers 1.4.328 or newer using -VulkanHeaders'}
 $taskBuild=Join-Path $taskProject '.private\lsfg-build'
-& (Join-Path $CMakeBin 'cmake.exe') -S $PSScriptRoot -B $taskBuild -G Ninja '-DCMAKE_BUILD_TYPE=Release' "-DCMAKE_CXX_COMPILER=$Compiler" "-DCMAKE_MAKE_PROGRAM=$(Join-Path $CMakeBin 'ninja.exe')" "-DLSFG_VULKAN_INCLUDE_DIR=$VulkanHeaders"
+& (Join-Path $CMakeBin 'cmake.exe') -S $PSScriptRoot -B $taskBuild -G Ninja '-DCMAKE_BUILD_TYPE=Release' "-DCMAKE_CXX_COMPILER=$Compiler" "-DCMAKE_C_COMPILER=$($Compiler -replace 'clang\+\+\.exe$','clang.exe')" "-DCMAKE_MAKE_PROGRAM=$(Join-Path $CMakeBin 'ninja.exe')" "-DLSFG_VULKAN_INCLUDE_DIR=$VulkanHeaders"
 if($LASTEXITCODE -ne 0){throw 'LSFG CMake configuration failed'}
 & (Join-Path $CMakeBin 'cmake.exe') --build $taskBuild -j 6 --target lsfg-host lsfg-pipe
 if($LASTEXITCODE -ne 0){throw 'LSFG native compilation failed'}

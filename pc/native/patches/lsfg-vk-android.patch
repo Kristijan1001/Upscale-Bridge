@@ -1,0 +1,878 @@
+diff --git a/framegen/include/common/utils.hpp b/framegen/include/common/utils.hpp
+index 82e7039..a00050c 100644
+--- a/framegen/include/common/utils.hpp
++++ b/framegen/include/common/utils.hpp
+@@ -19,6 +19,11 @@
+ 
+ namespace LSFG::Utils {
+ 
++    // Configure before creating any contexts. This changes resource layout
++    // and cache policy only; shader code and arithmetic remain identical.
++    void setReadOnlyImageLayouts(bool enabled);
++    [[nodiscard]] VkImageLayout sampledImageLayout();
++
+     ///
+     /// Insert memory barriers for images in a command buffer.
+     ///
+@@ -62,6 +67,11 @@ namespace LSFG::Utils {
+         const Core::CommandBuffer* commandBuffer;
+ 
+         std::vector<VkImageMemoryBarrier2> barriers;
++        // GENERAL-to-GENERAL dependencies need one global memory barrier,
++        // rather than one cache operation for every image in a CNN layer.
++        bool hasMemoryDependency{false};
++        VkAccessFlags2 srcAccessMask{0};
++        VkAccessFlags2 dstAccessMask{0};
+     };
+ 
+     ///
+diff --git a/framegen/public/lsfg_3_1.hpp b/framegen/public/lsfg_3_1.hpp
+index 09777a7..0eeb252 100644
+--- a/framegen/public/lsfg_3_1.hpp
++++ b/framegen/public/lsfg_3_1.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <vulkan/vulkan_core.h>
+ 
++#include <array>
+ #include <functional>
+ #include <cstdint>
+ #include <string>
+@@ -13,6 +14,35 @@ struct AHardwareBuffer;
+ 
+ namespace LSFG_3_1 {
+ 
++    struct ContextTimings {
++        bool valid{false};
++        uint64_t pairIndex{0};
++        double totalMs{0}, mipmapsMs{0}, alphaMs{0}, betaMs{0};
++        double gammaMs{0}, deltaMs{0}, generateMs{0};
++        std::array<double, 7> gammaLevelMs{};
++        std::array<double, 3> deltaLevelMs{};
++    };
++
++    /// Optional GPU timestamps. Disabled by default; enable for a bounded
++    /// diagnostic run. Unsupported timestamp queues return valid=false.
++    __attribute__((visibility("default")))
++    void setGpuTimingEnabled(bool enabled);
++
++    /// Experimental resource-layout path, disabled by default. Configure
++    /// before createContext; it does not change any shader or sample value.
++    __attribute__((visibility("default")))
++    void setReadOnlyImageLayouts(bool enabled);
++
++    /// Wait for the latest submitted pair on one context, including release
++    /// of its AHardwareBuffers. Other contexts/device queues are unaffected.
++    __attribute__((visibility("default")))
++    void waitContext(int32_t id);
++
++    /// Most recent completed pair; call waitContext before reading.
++    __attribute__((visibility("default")))
++    ContextTimings getContextTimings(int32_t id);
++
++
+     ///
+     /// Initialize the LSFG library.
+     ///
+diff --git a/framegen/src/common/utils.cpp b/framegen/src/common/utils.cpp
+index 20346c5..0d57392 100644
+--- a/framegen/src/common/utils.cpp
++++ b/framegen/src/common/utils.cpp
+@@ -21,7 +21,26 @@
+ using namespace LSFG;
+ using namespace LSFG::Utils;
+ 
++namespace {
++    bool readOnlyImageLayouts{false};
++}
++
++void Utils::setReadOnlyImageLayouts(bool enabled) {
++    readOnlyImageLayouts = enabled;
++}
++
++VkImageLayout Utils::sampledImageLayout() {
++    return readOnlyImageLayouts ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
++                               : VK_IMAGE_LAYOUT_GENERAL;
++}
++
+ BarrierBuilder& BarrierBuilder::addR2W(Core::Image& image) {
++    if (image.getLayout() == VK_IMAGE_LAYOUT_GENERAL) {
++        // Write-after-read only needs execution ordering. No read cache has
++        // to be made available or visible before the image is overwritten.
++        this->hasMemoryDependency = true;
++        return *this;
++    }
+     this->barriers.emplace_back(VkImageMemoryBarrier2 {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+@@ -30,6 +49,8 @@ BarrierBuilder& BarrierBuilder::addR2W(Core::Image& image) {
+         .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .oldLayout = image.getLayout(),
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = image.handle(),
+         .subresourceRange = {
+             .aspectMask = image.getAspectFlags(),
+@@ -43,6 +64,17 @@ BarrierBuilder& BarrierBuilder::addR2W(Core::Image& image) {
+ }
+ 
+ BarrierBuilder& BarrierBuilder::addW2R(Core::Image& image) {
++    const auto targetLayout = Utils::sampledImageLayout();
++    if (image.getLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
++            targetLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
++        return *this; // Already visible to compute reads; no intervening write.
++    if (image.getLayout() == VK_IMAGE_LAYOUT_GENERAL &&
++            targetLayout == VK_IMAGE_LAYOUT_GENERAL) {
++        this->hasMemoryDependency = true;
++        this->srcAccessMask |= VK_ACCESS_2_SHADER_WRITE_BIT;
++        this->dstAccessMask |= VK_ACCESS_2_SHADER_READ_BIT;
++        return *this;
++    }
+     this->barriers.emplace_back(VkImageMemoryBarrier2 {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+@@ -50,7 +82,9 @@ BarrierBuilder& BarrierBuilder::addW2R(Core::Image& image) {
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .oldLayout = image.getLayout(),
+-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .newLayout = targetLayout,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = image.handle(),
+         .subresourceRange = {
+             .aspectMask = image.getAspectFlags(),
+@@ -58,16 +92,28 @@ BarrierBuilder& BarrierBuilder::addW2R(Core::Image& image) {
+             .layerCount = 1
+         }
+     });
+-    image.setLayout(VK_IMAGE_LAYOUT_GENERAL);
++    image.setLayout(targetLayout);
+ 
+     return *this;
+ }
+ 
+ void BarrierBuilder::build() const {
+-    const VkDependencyInfo dependencyInfo = {
++    if (!this->hasMemoryDependency && this->barriers.empty())
++        return;
++
++    const VkMemoryBarrier2 memoryBarrier{
++        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++        .srcAccessMask = this->srcAccessMask,
++        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++        .dstAccessMask = this->dstAccessMask,
++    };
++    const VkDependencyInfo dependencyInfo{
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++        .memoryBarrierCount = this->hasMemoryDependency ? 1U : 0U,
++        .pMemoryBarriers = this->hasMemoryDependency ? &memoryBarrier : nullptr,
+         .imageMemoryBarrierCount = static_cast<uint32_t>(this->barriers.size()),
+-        .pImageMemoryBarriers = this->barriers.data()
++        .pImageMemoryBarriers = this->barriers.data(),
+     };
+     vkCmdPipelineBarrier2(this->commandBuffer->handle(), &dependencyInfo);
+ }
+@@ -105,6 +151,8 @@ void Utils::uploadImage(const Core::Device& device, const Core::CommandPool& com
+         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+         .oldLayout = image.getLayout(),
+         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = image.handle(),
+         .subresourceRange = {
+             .aspectMask = image.getAspectFlags(),
+@@ -156,6 +204,8 @@ void Utils::clearImage(const Core::Device& device, Core::Image& image, bool whit
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .oldLayout = image.getLayout(),
+         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = image.handle(),
+         .subresourceRange = {
+             .aspectMask = image.getAspectFlags(),
+diff --git a/framegen/src/core/descriptorset.cpp b/framegen/src/core/descriptorset.cpp
+index 0bb54c4..17e5009 100644
+--- a/framegen/src/core/descriptorset.cpp
++++ b/framegen/src/core/descriptorset.cpp
+@@ -11,6 +11,7 @@
+ #include "core/sampler.hpp"
+ #include "core/buffer.hpp"
+ #include "common/exception.hpp"
++#include "common/utils.hpp"
+ 
+ #include <memory>
+ #include <cstdint>
+@@ -55,6 +56,9 @@ void DescriptorSet::bind(const CommandBuffer& commandBuffer, const Pipeline& pip
+ // updater class
+ 
+ DescriptorSetUpdateBuilder& DescriptorSetUpdateBuilder::add(VkDescriptorType type, const Image& image) {
++    // The initialized zero dummy stays GENERAL for its entire lifetime.
++    const bool isFallback = !this->device->supportsNullDescriptor() &&
++        image.getView() == this->device->getFallbackDescriptorImage().getView();
+     this->entries.push_back({
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = this->descriptorSet->handle(),
+@@ -63,7 +67,8 @@ DescriptorSetUpdateBuilder& DescriptorSetUpdateBuilder::add(VkDescriptorType typ
+         .descriptorType = type,
+         .pImageInfo = new VkDescriptorImageInfo {
+             .imageView = image.getView(),
+-            .imageLayout = VK_IMAGE_LAYOUT_GENERAL
++            .imageLayout = type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && !isFallback
++                ? Utils::sampledImageLayout() : VK_IMAGE_LAYOUT_GENERAL
+         },
+         .pBufferInfo = nullptr
+     });
+diff --git a/framegen/src/core/device.cpp b/framegen/src/core/device.cpp
+index cc14ea2..6c8afaf 100644
+--- a/framegen/src/core/device.cpp
++++ b/framegen/src/core/device.cpp
+@@ -22,6 +22,7 @@ const std::vector<const char*> requiredExtensions = {
+ #else
+     // On Android we share via AHardwareBuffer, not opaque FDs.
+     "VK_ANDROID_external_memory_android_hardware_buffer",
++    "VK_EXT_queue_family_foreign",
+     "VK_KHR_external_memory",                  // base ext, dependency
+     "VK_KHR_sampler_ycbcr_conversion",         // dependency of AHB ext
+     "VK_KHR_dedicated_allocation",             // required for dedicated AHB import
+@@ -123,15 +124,14 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
+     // shaderFloat16 feature explicitly enabled. We probe and unconditionally
+     // enable it when supported — there's no downside on FP32-only sessions and
+     // it lets the FP16 path "just work" when the user toggles it on.
+-    VkPhysicalDeviceShaderFloat16Int8Features fp16Probe{
+-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+-    };
+-    VkPhysicalDeviceFeatures2 featsProbe{
+-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+-        .pNext = &fp16Probe,
+-    };
+-    vkGetPhysicalDeviceFeatures2(*physicalDevice, &featsProbe);
+-    const bool hasFloat16 = fp16Probe.shaderFloat16 == VK_TRUE;
++    VkPhysicalDeviceVulkan13Features probe13{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++    VkPhysicalDeviceVulkan12Features probe12{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,.pNext=&probe13};
++    VkPhysicalDeviceFeatures2 featsProbe{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,.pNext=&probe12};
++    vkGetPhysicalDeviceFeatures2(*physicalDevice,&featsProbe);
++    const bool hasFloat16=probe12.shaderFloat16==VK_TRUE;
++    if(!probe12.timelineSemaphore || !probe12.vulkanMemoryModel || !probe13.synchronization2 ||
++       !probe13.robustImageAccess || !featsProbe.features.robustBufferAccess)
++        throw LSFG::vulkan_error(VK_ERROR_FEATURE_NOT_PRESENT,"Required LSFG synchronization/robust-access features are unavailable");
+ 
+     // create logical device
+     const float queuePriority{1.0F}; // highest priority
+@@ -142,6 +142,7 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
+     VkPhysicalDeviceVulkan13Features features13{
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         .pNext = hasRobustness2 ? &robustness2 : nullptr,
++        .robustImageAccess = VK_TRUE,
+         .synchronization2 = VK_TRUE
+     };
+     // shaderFloat16 is exposed in core Vulkan 1.2 — same struct we already
+@@ -161,13 +162,23 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
+         .queueCount = 1,
+         .pQueuePriorities = &queuePriority
+     };
++    // LSFG's R8/RG16/RGBA16 storage-image shaders declare this capability.
++    // Advertising support is insufficient: it must be enabled on the device.
++    if (!featsProbe.features.shaderStorageImageExtendedFormats)
++        throw LSFG::vulkan_error(VK_ERROR_FEATURE_NOT_PRESENT,
++            "LSFG requires shaderStorageImageExtendedFormats");
++    const VkPhysicalDeviceFeatures coreFeatures{
++        .robustBufferAccess = VK_TRUE,
++        .shaderStorageImageExtendedFormats = VK_TRUE,
++    };
+     const VkDeviceCreateInfo deviceCreateInfo{
+         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+         .pNext = &features12,
+         .queueCreateInfoCount = 1,
+         .pQueueCreateInfos = &computeQueueDesc,
+         .enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size()),
+-        .ppEnabledExtensionNames = enabledExtensions.data()
++        .ppEnabledExtensionNames = enabledExtensions.data(),
++        .pEnabledFeatures = &coreFeatures
+     };
+     VkDevice deviceHandle{};
+     res = vkCreateDevice(*physicalDevice, &deviceCreateInfo, nullptr, &deviceHandle);
+@@ -194,6 +205,67 @@ Device::Device(const Instance& instance, uint64_t deviceUUID) {
+     if (!this->nullDescriptorSupported) {
+         this->fallbackDescriptorImage = std::make_shared<Core::Image>(*this,
+             VkExtent2D{1, 1}, VK_FORMAT_R8G8B8A8_UNORM,
+-            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
++            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++            VK_IMAGE_USAGE_TRANSFER_DST_BIT);
++        // A null descriptor reads zero. Uninitialized fallback memory does not.
++        // Initialize it once and make the transfer visible to shader reads.
++        VkCommandPool pool{};
++        const VkCommandPoolCreateInfo poolInfo{
++            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++            .queueFamilyIndex = this->computeFamilyIdx,
++        };
++        auto initializeResult = vkCreateCommandPool(deviceHandle, &poolInfo, nullptr, &pool);
++        if (initializeResult != VK_SUCCESS)
++            throw LSFG::vulkan_error(initializeResult, "Create fallback command pool");
++        VkCommandBuffer command{};
++        const VkCommandBufferAllocateInfo allocation{
++            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++            .commandPool = pool,
++            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++            .commandBufferCount = 1,
++        };
++        initializeResult = vkAllocateCommandBuffers(deviceHandle, &allocation, &command);
++        if (initializeResult != VK_SUCCESS) {
++            vkDestroyCommandPool(deviceHandle, pool, nullptr);
++            throw LSFG::vulkan_error(initializeResult, "Allocate fallback command buffer");
++        }
++        const VkCommandBufferBeginInfo begin{
++            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++        };
++        vkBeginCommandBuffer(command, &begin);
++        VkImageMemoryBarrier barrier{
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = this->fallbackDescriptorImage->handle(),
++            .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1},
++        };
++        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++        const VkClearColorValue zero{};
++        vkCmdClearColorImage(command, barrier.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++            &zero, 1, &barrier.subresourceRange);
++        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
++            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++        vkEndCommandBuffer(command);
++        const VkSubmitInfo submit{
++            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++            .commandBufferCount = 1,
++            .pCommandBuffers = &command,
++        };
++        initializeResult = vkQueueSubmit(this->computeQueue, 1, &submit, VK_NULL_HANDLE);
++        if (initializeResult == VK_SUCCESS) initializeResult = vkQueueWaitIdle(this->computeQueue);
++        vkDestroyCommandPool(deviceHandle, pool, nullptr);
++        if (initializeResult != VK_SUCCESS)
++            throw LSFG::vulkan_error(initializeResult, "Initialize zero fallback descriptor");
++        this->fallbackDescriptorImage->setLayout(VK_IMAGE_LAYOUT_GENERAL);
+     }
+ }
+diff --git a/framegen/v3.1_include/v3_1/context.hpp b/framegen/v3.1_include/v3_1/context.hpp
+index dd7a670..42f541b 100644
+--- a/framegen/v3.1_include/v3_1/context.hpp
++++ b/framegen/v3.1_include/v3_1/context.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "lsfg_3_1.hpp"
+ #include "core/image.hpp"
+ #include "core/semaphore.hpp"
+ #include "core/fence.hpp"
+@@ -17,6 +18,7 @@
+ #include <vector>
+ #include <cstdint>
+ #include <array>
++#include <memory>
+ 
+ #ifdef __ANDROID__
+ struct AHardwareBuffer;
+@@ -66,6 +68,11 @@ namespace LSFG_3_1 {
+         void present(Vulkan& vk,
+             int inSem, const std::vector<int>& outSem);
+ 
++        void setGpuTimingEnabled(bool enabled) { this->gpuTimingEnabled = enabled; }
++        void wait(Vulkan& vk);
++        void collectTimings(Vulkan& vk);
++        [[nodiscard]] ContextTimings getTimings() const { return this->timings; }
++
+         // Trivially copyable, moveable and destructible
+         Context(const Context&) = default;
+         Context& operator=(const Context&) = default;
+@@ -86,8 +93,19 @@ namespace LSFG_3_1 {
+             std::vector<Core::CommandBuffer> cmdBuffers2; // command buffers for second step
+ 
+             bool shouldWait{false};
++            std::shared_ptr<VkQueryPool> timestampPool;
++            uint32_t timestampCount{0};
++            uint64_t pairIndex{0};
++            bool timingRecorded{false};
+         };
+         std::array<RenderData, 8> data;
++        bool gpuTimingEnabled{false};
++        uint32_t timestampValidBits{0};
++        float timestampPeriod{0};
++        ContextTimings timings;
++        bool prepareTimings(Vulkan& vk, RenderData& data);
++        void writeTimestamp(const Core::CommandBuffer& buf,
++            const RenderData& data, uint32_t index) const;
+ 
+         Shaders::Mipmaps mipmaps;
+         std::array<Shaders::Alpha, 7> alpha;
+diff --git a/framegen/v3.1_include/v3_1/shaders/alpha.hpp b/framegen/v3.1_include/v3_1/shaders/alpha.hpp
+index 11e516b..ddc2c7d 100644
+--- a/framegen/v3.1_include/v3_1/shaders/alpha.hpp
++++ b/framegen/v3.1_include/v3_1/shaders/alpha.hpp
+@@ -36,6 +36,11 @@ namespace LSFG_3_1::Shaders {
+         ///
+         void Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount);
+ 
++        /// Dispatch independent pyramid levels stage by stage. This preserves
++        /// every shader invocation while sharing each stage's dependency.
++        static void DispatchBatch(std::array<Alpha, 7>& levels,
++            const Core::CommandBuffer& buf, uint64_t frameCount);
++
+         /// Get the output images
+         [[nodiscard]] const auto& getOutImages() const { return this->outImgs; }
+ 
+diff --git a/framegen/v3.1_src/context.cpp b/framegen/v3.1_src/context.cpp
+index 6b7d51d..c5747af 100644
+--- a/framegen/v3.1_src/context.cpp
++++ b/framegen/v3.1_src/context.cpp
+@@ -10,6 +10,7 @@
+ #include <algorithm>
+ #include <optional>
+ #include <cstdint>
++#include <memory>
+ 
+ using namespace LSFG_3_1;
+ 
+@@ -29,7 +30,7 @@ void add_external_acquire(std::vector<VkImageMemoryBarrier2>& barriers,
+         .dstAccessMask = accessMask,
+         .oldLayout = image.getLayout(),
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+         .dstQueueFamilyIndex = vk.device.getComputeFamilyIdx(),
+         .image = image.handle(),
+         .subresourceRange = {
+@@ -38,6 +39,7 @@ void add_external_acquire(std::vector<VkImageMemoryBarrier2>& barriers,
+             .layerCount = 1,
+         },
+     });
++    image.setLayout(VK_IMAGE_LAYOUT_GENERAL);
+ }
+ 
+ void add_external_release(std::vector<VkImageMemoryBarrier2>& barriers,
+@@ -54,7 +56,7 @@ void add_external_release(std::vector<VkImageMemoryBarrier2>& barriers,
+         .oldLayout = image.getLayout(),
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = vk.device.getComputeFamilyIdx(),
+-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+         .image = image.handle(),
+         .subresourceRange = {
+             .aspectMask = image.getAspectFlags(),
+@@ -62,6 +64,7 @@ void add_external_release(std::vector<VkImageMemoryBarrier2>& barriers,
+             .layerCount = 1,
+         },
+     });
++    image.setLayout(VK_IMAGE_LAYOUT_GENERAL);
+ }
+ 
+ void emit_external_barriers(const Core::CommandBuffer& buf,
+@@ -115,7 +118,7 @@ Context::Context(Vulkan& vk,
+         this->delta.at(i - 4) = Shaders::Delta(vk,
+             this->alpha.at(6 - i).getOutImages(),
+             this->beta.getOutImages().at(6 - i),
+-            (i == 4) ? std::nullopt : std::make_optional(this->gamma.at(i - 1).getOutImage()),
++            std::make_optional(this->gamma.at(i - 1).getOutImage()),
+             (i == 4) ? std::nullopt : std::make_optional(this->delta.at(i - 5).getOutImage1()),
+             (i == 4) ? std::nullopt : std::make_optional(this->delta.at(i - 5).getOutImage2()));
+     }
+@@ -145,6 +148,11 @@ void Context::present(Vulkan& vk,
+ 
+     data.cmdBuffer1 = Core::CommandBuffer(vk.device, vk.commandPool);
+     data.cmdBuffer1.begin();
++    data.timingRecorded = this->prepareTimings(vk, data);
++    if (data.timingRecorded) {
++        vkCmdResetQueryPool(data.cmdBuffer1.handle(), *data.timestampPool, 0, data.timestampCount);
++        this->writeTimestamp(data.cmdBuffer1, data, 0);
++    }
+ 
+ #ifdef __ANDROID__
+     {
+@@ -157,9 +165,11 @@ void Context::present(Vulkan& vk,
+ #endif
+ 
+     this->mipmaps.Dispatch(data.cmdBuffer1, this->frameIdx);
+-    for (size_t i = 0; i < 7; i++)
+-        this->alpha.at(6 - i).Dispatch(data.cmdBuffer1, this->frameIdx);
++    this->writeTimestamp(data.cmdBuffer1, data, 1);
++    Shaders::Alpha::DispatchBatch(this->alpha, data.cmdBuffer1, this->frameIdx);
++    this->writeTimestamp(data.cmdBuffer1, data, 2);
+     this->beta.Dispatch(data.cmdBuffer1, this->frameIdx);
++    this->writeTimestamp(data.cmdBuffer1, data, 3);
+ 
+     data.cmdBuffer1.end();
+     std::vector<Core::Semaphore> waits = { data.inSemaphore };
+@@ -179,6 +189,8 @@ void Context::present(Vulkan& vk,
+         auto& buf2 = data.cmdBuffers2.at(pass);
+         buf2 = Core::CommandBuffer(vk.device, vk.commandPool);
+         buf2.begin();
++        uint32_t timestamp = 4 + static_cast<uint32_t>(pass) * 12;
++        this->writeTimestamp(buf2, data, timestamp++);
+ 
+ #ifdef __ANDROID__
+         {
+@@ -192,8 +204,11 @@ void Context::present(Vulkan& vk,
+ 
+         for (size_t i = 0; i < 7; i++) {
+             this->gamma.at(i).Dispatch(buf2, this->frameIdx, pass);
+-            if (i >= 4)
++            this->writeTimestamp(buf2, data, timestamp++);
++            if (i >= 4) {
+                 this->delta.at(i - 4).Dispatch(buf2, this->frameIdx, pass);
++                this->writeTimestamp(buf2, data, timestamp++);
++            }
+         }
+         this->generate.Dispatch(buf2, this->frameIdx, pass);
+ 
+@@ -211,6 +226,7 @@ void Context::present(Vulkan& vk,
+         }
+ #endif
+ 
++        this->writeTimestamp(buf2, data, timestamp);
+         buf2.end();
+         std::vector<Core::Semaphore> signals = { outSemaphore };
+         if (inSem < 0) signals.clear();
+@@ -273,7 +289,7 @@ Context::Context(Vulkan& vk,
+         this->delta.at(i - 4) = Shaders::Delta(vk,
+             this->alpha.at(6 - i).getOutImages(),
+             this->beta.getOutImages().at(6 - i),
+-            (i == 4) ? std::nullopt : std::make_optional(this->gamma.at(i - 1).getOutImage()),
++            std::make_optional(this->gamma.at(i - 1).getOutImage()),
+             (i == 4) ? std::nullopt : std::make_optional(this->delta.at(i - 5).getOutImage1()),
+             (i == 4) ? std::nullopt : std::make_optional(this->delta.at(i - 5).getOutImage2()));
+     }
+@@ -286,3 +302,104 @@ Context::Context(Vulkan& vk,
+ }
+ 
+ #endif // __ANDROID__
++
++bool Context::prepareTimings(Vulkan& vk, RenderData& data) {
++    if (!this->gpuTimingEnabled)
++        return false;
++    if (this->timestampPeriod == 0) {
++        VkPhysicalDeviceProperties properties{};
++        vkGetPhysicalDeviceProperties(vk.device.getPhysicalDevice(), &properties);
++        this->timestampPeriod = properties.limits.timestampPeriod;
++        uint32_t count = 0;
++        vkGetPhysicalDeviceQueueFamilyProperties(vk.device.getPhysicalDevice(), &count, nullptr);
++        std::vector<VkQueueFamilyProperties> families(count);
++        vkGetPhysicalDeviceQueueFamilyProperties(vk.device.getPhysicalDevice(), &count, families.data());
++        this->timestampValidBits = families.at(vk.device.getComputeFamilyIdx()).timestampValidBits;
++    }
++    if (!this->timestampValidBits || this->timestampPeriod <= 0)
++        return false;
++    if (!data.timestampPool) {
++        data.timestampCount = 4 + static_cast<uint32_t>(vk.generationCount) * 12;
++        const VkQueryPoolCreateInfo info{
++            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++            .queryType = VK_QUERY_TYPE_TIMESTAMP,
++            .queryCount = data.timestampCount,
++        };
++        VkQueryPool pool{};
++        const auto result = vkCreateQueryPool(vk.device.handle(), &info, nullptr, &pool);
++        if (result != VK_SUCCESS)
++            throw LSFG::vulkan_error(result, "Create framegen timestamp pool");
++        data.timestampPool = std::shared_ptr<VkQueryPool>(new VkQueryPool(pool),
++            [dev = vk.device.handle()](VkQueryPool* value) {
++                vkDestroyQueryPool(dev, *value, nullptr);
++                delete value;
++            });
++    }
++    data.pairIndex = this->frameIdx;
++    return true;
++}
++
++void Context::writeTimestamp(const Core::CommandBuffer& buf,
++        const RenderData& data, uint32_t index) const {
++    if (data.timingRecorded)
++        vkCmdWriteTimestamp2(buf.handle(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++            *data.timestampPool, index);
++}
++
++void Context::wait(Vulkan& vk) {
++    if (this->frameIdx == 0)
++        return;
++    auto& latest = this->data.at((this->frameIdx - 1) % this->data.size());
++    // All submissions use one compute queue. Its last fence covers the
++    // preparation and every earlier synthesis pass without idling the device.
++    if (latest.shouldWait && !latest.completionFences.empty() &&
++            !latest.completionFences.back().wait(vk.device, UINT64_MAX))
++        throw LSFG::vulkan_error(VK_TIMEOUT, "Framegen context wait timed out");
++    this->collectTimings(vk);
++}
++
++void Context::collectTimings(Vulkan& vk) {
++    if (this->frameIdx == 0)
++        return;
++    auto& latest = this->data.at((this->frameIdx - 1) % this->data.size());
++    if (!latest.timingRecorded)
++        return;
++    std::vector<uint64_t> values(latest.timestampCount);
++    const auto result = vkGetQueryPoolResults(vk.device.handle(), *latest.timestampPool,
++        0, latest.timestampCount, values.size() * sizeof(uint64_t), values.data(),
++        sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
++    if (result == VK_NOT_READY)
++        return;
++    if (result != VK_SUCCESS)
++        throw LSFG::vulkan_error(result, "Read framegen GPU timestamps");
++    const uint64_t mask = this->timestampValidBits == 64 ? UINT64_MAX
++        : (uint64_t{1} << this->timestampValidBits) - 1;
++    const auto milliseconds = [&](size_t begin, size_t end) {
++        return static_cast<double>((values.at(end) - values.at(begin)) & mask)
++            * static_cast<double>(this->timestampPeriod) / 1000000.0;
++    };
++    ContextTimings sample;
++    sample.valid = true;
++    sample.pairIndex = latest.pairIndex;
++    sample.totalMs = milliseconds(0, latest.timestampCount - 1);
++    sample.mipmapsMs = milliseconds(0, 1);
++    sample.alphaMs = milliseconds(1, 2);
++    sample.betaMs = milliseconds(2, 3);
++    for (size_t pass = 0; pass < vk.generationCount; ++pass) {
++        size_t previous = 4 + pass * 12;
++        for (size_t level = 0; level < 7; ++level) {
++            const auto gammaMs = milliseconds(previous, previous + 1);
++            sample.gammaLevelMs.at(level) += gammaMs;
++            sample.gammaMs += gammaMs;
++            ++previous;
++            if (level >= 4) {
++                const auto deltaMs = milliseconds(previous, previous + 1);
++                sample.deltaLevelMs.at(level - 4) += deltaMs;
++                sample.deltaMs += deltaMs;
++                ++previous;
++            }
++        }
++        sample.generateMs += milliseconds(previous, previous + 1);
++    }
++    this->timings = sample;
++}
+diff --git a/framegen/v3.1_src/lsfg.cpp b/framegen/v3.1_src/lsfg.cpp
+index 5021b79..409c491 100644
+--- a/framegen/v3.1_src/lsfg.cpp
++++ b/framegen/v3.1_src/lsfg.cpp
+@@ -26,6 +26,7 @@ namespace {
+     std::optional<Core::Instance> instance;
+     std::optional<Vulkan> device;
+     std::unordered_map<int32_t, Context> contexts;
++    bool gpuTimingEnabled{false};
+ }
+ 
+ void LSFG_3_1::initialize(uint64_t deviceUUID,
+@@ -34,6 +35,7 @@ void LSFG_3_1::initialize(uint64_t deviceUUID,
+     if (instance.has_value() || device.has_value())
+         return;
+ 
++    try {
+     instance.emplace();
+     device.emplace(Vulkan {
+         .device{*instance, deviceUUID},
+@@ -50,6 +52,7 @@ void LSFG_3_1::initialize(uint64_t deviceUUID,
+     device->shaders = Pool::ShaderPool(loader);
+ 
+     std::srand(static_cast<uint32_t>(std::time(nullptr)));
++    } catch (...) { contexts.clear(); device.reset(); instance.reset(); throw; }
+ }
+ 
+ int32_t LSFG_3_1::createContext(
+@@ -71,6 +74,7 @@ void LSFG_3_1::presentContext(int32_t id, int inSem, const std::vector<int>& out
+     if (it == contexts.end())
+         throw LSFG::vulkan_error(VK_ERROR_UNKNOWN, "Context not found");
+ 
++    it->second.setGpuTimingEnabled(gpuTimingEnabled);
+     it->second.present(*device, inSem, outSem);
+ }
+ 
+@@ -87,13 +91,8 @@ void LSFG_3_1::deleteContext(int32_t id) {
+ }
+ 
+ void LSFG_3_1::finalize() {
+-    if (!instance.has_value() || !device.has_value())
+-        return;
+-
+-    vkDeviceWaitIdle(device->device.handle());
+-    contexts.clear();
+-    device.reset();
+-    instance.reset();
++    if (device.has_value()) vkDeviceWaitIdle(device->device.handle());
++    contexts.clear();device.reset();instance.reset();
+ }
+ 
+ #ifdef __ANDROID__
+@@ -118,5 +117,34 @@ int32_t LSFG_3_1::createContextFromAHB(
+ void LSFG_3_1::waitIdle() {
+     if (!device.has_value()) return;
+     vkDeviceWaitIdle(device->device.handle());
++    for (auto& [id, context] : contexts)
++        context.collectTimings(*device);
+ }
+ #endif
++
++void LSFG_3_1::setGpuTimingEnabled(bool enabled) {
++    gpuTimingEnabled = enabled;
++}
++
++void LSFG_3_1::waitContext(int32_t id) {
++    if (!device.has_value())
++        throw LSFG::vulkan_error(VK_ERROR_INITIALIZATION_FAILED, "LSFG not initialized");
++    auto it = contexts.find(id);
++    if (it == contexts.end())
++        throw LSFG::vulkan_error(VK_ERROR_UNKNOWN, "Context not found");
++    it->second.wait(*device);
++}
++
++LSFG_3_1::ContextTimings LSFG_3_1::getContextTimings(int32_t id) {
++    auto it = contexts.find(id);
++    if (it == contexts.end())
++        throw LSFG::vulkan_error(VK_ERROR_UNKNOWN, "Context not found");
++    return it->second.getTimings();
++}
++
++void LSFG_3_1::setReadOnlyImageLayouts(bool enabled) {
++    if (!contexts.empty())
++        throw LSFG::vulkan_error(VK_ERROR_INITIALIZATION_FAILED,
++            "Configure image layouts before creating framegen contexts");
++    Utils::setReadOnlyImageLayouts(enabled);
++}
+diff --git a/framegen/v3.1_src/shaders/alpha.cpp b/framegen/v3.1_src/shaders/alpha.cpp
+index 1d36b1d..5e7e1c5 100644
+--- a/framegen/v3.1_src/shaders/alpha.cpp
++++ b/framegen/v3.1_src/shaders/alpha.cpp
+@@ -138,3 +138,42 @@ void Alpha::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount) {
+     this->lastDescriptorSet.at(frameCount % 3).bind(buf, this->pipelines.at(3));
+     buf.dispatch(threadsX, threadsY, 1);
+ }
++
++void Alpha::DispatchBatch(std::array<Alpha, 7>& levels,
++        const Core::CommandBuffer& buf, uint64_t frameCount) {
++    // No Alpha level reads another level. Keep all 28 dispatches, but group
++    // their four dependencies and pipeline binds instead of stalling after
++    // each individual level's pass.
++    for (size_t stage = 0; stage < 4; ++stage) {
++        Utils::BarrierBuilder barriers(buf);
++        for (auto& level : levels) {
++            switch (stage) {
++            case 0:
++                barriers.addW2R(level.inImg).addR2W(level.tempImgs1);
++                break;
++            case 1:
++                barriers.addW2R(level.tempImgs1).addR2W(level.tempImgs2);
++                break;
++            case 2:
++                barriers.addW2R(level.tempImgs2).addR2W(level.tempImgs3);
++                break;
++            case 3:
++                barriers.addW2R(level.tempImgs3)
++                    .addR2W(level.outImgs.at(frameCount % 3));
++                break;
++            }
++        }
++        barriers.build();
++        levels.at(0).pipelines.at(stage).bind(buf);
++        for (size_t i = 0; i < levels.size(); ++i) {
++            auto& level = levels.at(levels.size() - 1 - i);
++            const auto extent = stage < 2 ? level.tempImgs1.at(0).getExtent()
++                                         : level.tempImgs3.at(0).getExtent();
++            if (stage < 3)
++                level.descriptorSets.at(stage).bind(buf, level.pipelines.at(stage));
++            else
++                level.lastDescriptorSet.at(frameCount % 3).bind(buf, level.pipelines.at(stage));
++            buf.dispatch((extent.width + 7) >> 3, (extent.height + 7) >> 3, 1);
++        }
++    }
++}
+diff --git a/framegen/v3.1_src/shaders/delta.cpp b/framegen/v3.1_src/shaders/delta.cpp
+index fbd2624..da0e65a 100644
+--- a/framegen/v3.1_src/shaders/delta.cpp
++++ b/framegen/v3.1_src/shaders/delta.cpp
+@@ -106,7 +106,7 @@ Delta::Delta(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
+         auto& pass = this->passes.emplace_back();
+         pass.buffer = vk.resources.getBuffer(vk.device,
+             static_cast<float>(pass_idx + 1) / static_cast<float>(vk.generationCount + 1),
+-            false, !this->optImg1.has_value());
++            false, !this->optImg2.has_value());
+         for (size_t i = 0; i < 3; i++) {
+             pass.firstDescriptorSet.at(i) = Core::DescriptorSet(vk.device, vk.descriptorPool,
+                 this->shaderModules.at(0));
+@@ -116,7 +116,7 @@ Delta::Delta(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
+                 .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers.at(2))
+                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs1.at((i + 2) % 3))
+                 .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImgs1.at(i % 3))
+-                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->optImg1)
++                .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->optImg2)
+                 .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs1.at(0))
+                 .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs1.at(1))
+                 .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->tempImgs1.at(2))
+@@ -152,7 +152,7 @@ Delta::Delta(Vulkan& vk, std::array<std::array<Core::Image, 4>, 3> inImgs1,
+             .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers.at(0))
+             .add(VK_DESCRIPTOR_TYPE_SAMPLER, this->samplers.at(2))
+             .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->tempImgs2)
+-            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->optImg1)
++            .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->optImg2)
+             .add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, this->inImg2)
+             .add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, this->outImg1)
+             .build();
+@@ -223,7 +223,7 @@ void Delta::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uint64
+     Utils::BarrierBuilder(buf)
+         .addW2R(this->inImgs1.at((frameCount + 2) % 3))
+         .addW2R(this->inImgs1.at(frameCount % 3))
+-        .addW2R(this->optImg1)
++        .addW2R(this->optImg2)
+         .addR2W(this->tempImgs1.at(0))
+         .addR2W(this->tempImgs1.at(1))
+         .addR2W(this->tempImgs1.at(2))
+@@ -268,7 +268,7 @@ void Delta::Dispatch(const Core::CommandBuffer& buf, uint64_t frameCount, uint64
+     // fifth shader
+     Utils::BarrierBuilder(buf)
+         .addW2R(this->tempImgs2)
+-        .addW2R(this->optImg1)
++        .addW2R(this->optImg2)
+         .addW2R(this->inImg2)
+         .addR2W(this->outImg1)
+         .build();
+diff --git a/framegen/v3.1p_src/context.cpp b/framegen/v3.1p_src/context.cpp
+index 4b01791..158d8bc 100644
+--- a/framegen/v3.1p_src/context.cpp
++++ b/framegen/v3.1p_src/context.cpp
+@@ -30,7 +30,7 @@ void add_external_acquire(std::vector<VkImageMemoryBarrier2>& barriers,
+         .dstAccessMask = accessMask,
+         .oldLayout = image.getLayout(),
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+         .dstQueueFamilyIndex = vk.device.getComputeFamilyIdx(),
+         .image = image.handle(),
+         .subresourceRange = {
+@@ -39,6 +39,7 @@ void add_external_acquire(std::vector<VkImageMemoryBarrier2>& barriers,
+             .layerCount = 1,
+         },
+     });
++    image.setLayout(VK_IMAGE_LAYOUT_GENERAL);
+ }
+ 
+ void add_external_release(std::vector<VkImageMemoryBarrier2>& barriers,
+@@ -55,7 +56,7 @@ void add_external_release(std::vector<VkImageMemoryBarrier2>& barriers,
+         .oldLayout = image.getLayout(),
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = vk.device.getComputeFamilyIdx(),
+-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+         .image = image.handle(),
+         .subresourceRange = {
+             .aspectMask = image.getAspectFlags(),
+@@ -63,6 +64,7 @@ void add_external_release(std::vector<VkImageMemoryBarrier2>& barriers,
+             .layerCount = 1,
+         },
+     });
++    image.setLayout(VK_IMAGE_LAYOUT_GENERAL);
+ }
+ 
+ void emit_external_barriers(const Core::CommandBuffer& buf,

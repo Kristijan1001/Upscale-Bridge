@@ -40,3 +40,17 @@ copy into CPU memory precedes deinterleaving. No image precision, shader quality
 resolution, interpolation phase or original-frame behavior changes. The optional
 `lsfg_host_get_timings` export reports stage times without changing ABI version 1
 or the existing frame-processing calls.
+
+Local patches applied on 2026-12-19 (Lossless Scaling 3.3 and LSFG 4):
+
+1. `shader_registry.cpp`: when the SPIR-V bank is missing, translate the Direct3D
+   shader of the same number with `pc/native/lsfg/shared/lsfg_dxbc.c`.
+2. New `lsfg-vk-backend/src/lsfg4/`: LSFG 4 on the pass list of
+   `shared/lsfg4_graph.c`. `lsfgvk.cpp` now has an abstract context with a 3.1 and
+   a 4 implementation, selected per instance (`Algorithm`).
+3. `lsfgvk.cpp`: the first gamma and first delta stage of LSFG 3.1 get constants
+   with `firstIter` / `firstIterS` set, as the original does.
+4. `command_buffer.cpp`: a dispatch with one global memory barrier, and clearing a
+   new image to zero.
+5. `vulkan.cpp`: enable `shaderStorageImageWriteWithoutFormat`; translated shaders
+   leave the output format to the image view.

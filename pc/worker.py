@@ -750,7 +750,7 @@ class Worker:
             # never run on generated frames (the desktop renderer's order).
             # Exact-RGB transports keep the VapourSynth stage before them.
             lsfg["stage"] = "after-shaders" if lsfg_pipe else "vapoursynth"
-            self._update(lsfgStage=lsfg["stage"], lsfgMultiplier=int(lsfg["multiplier"]))
+            self._update(lsfgStage=lsfg["stage"], lsfgMultiplier=int(lsfg["multiplier"]), lsfgVersion=lsfg.get("version", "3.1"))
         (directory / "processing-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         metadata_path = directory / "vs-metadata.json"
         metadata_path.unlink(missing_ok=True)
@@ -892,6 +892,8 @@ class Worker:
             flow = max(0.25, min(1.0, max(probe["width"] / out_w, probe["height"] / out_h)))
             lsfg_command = [str(lsfg_pipe), "--width", str(out_w), "--height", str(out_h),
                             "--multiplier", str(int(lsfg["multiplier"])), "--flow", f"{flow:.6f}", "--dll", str(lsfg["dll_path"])]
+            if lsfg.get("version", "3.1") != "3.1":
+                lsfg_command += ["--lsfg", str(lsfg["version"])]
             lsfg_process = self._spawn(lsfg_command, stdin=render_process.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment, bufsize=0)
             render_process.stdout.close()
             threading.Thread(target=self._reader, args=(lsfg_process.stderr,), daemon=True).start()

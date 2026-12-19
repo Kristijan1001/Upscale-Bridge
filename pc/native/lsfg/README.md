@@ -1,6 +1,18 @@
+# LSFG 3.1 and LSFG 4
+
+Both versions are read from the owner's installed `Lossless.dll`. LSFG 4 needs
+Lossless Scaling 3.3 or newer. Since 3.3 the DLL holds Direct3D bytecode only, so
+`shared/lsfg_dxbc.c` translates it to SPIR-V in memory; older DLLs still work.
+`shared/lsfg4_graph.c` lists the LSFG 4 passes for any video size. The mpv tree
+uses copies of both files; change them here first.
+
+`jub_lsfg_pipe.exe --lsfg 4`, `lsfg_host_create_algorithm(..., LSFG_HOST_LSFG_4,
+...)` (host ABI 3) and `interpolate(clip, 2, version="4")` select LSFG 4. Everything
+defaults to 3.1 at this level; the Bridge catalog and the player menu offer both.
+
 # Bridge (PC-assisted tablet frame generation) - 11 November 2026
 
-The tablet gets LSFG from the PC: pick **LSFG 3.1 x2 / x3 / x4** under
+The tablet gets LSFG from the PC: pick **LSFG 4** or **LSFG 3.1**, x2 / x3 / x4, under
 Motion smoothing in the add-on chain, normally together with an upscaler such
 as General. In High quality the worker runs
 
@@ -56,7 +68,8 @@ package. Set the `JUB_LSFG_DLL` environment variable for a different installatio
 The Windows backend is GPL-3.0-or-later source from
 [56TR/lsfg-vk-windows](https://github.com/56TR/lsfg-vk-windows), informed by the
 [LSFG-Android project](https://github.com/FrankBarretta/LSFG-Android).
-The modified source is in this folder.
+The complete local source and changes are retained under the Bridge workspace:
+`pc/native/lsfg` and `research/lsfg-vk-windows`.
 See `UPSTREAM_PATCHES.md` for the exact upstream commit and four correctness fixes.
 
 Build locally with `pc/native/lsfg/build.ps1`; deploy with

@@ -7,6 +7,23 @@ local label = 'jub_lsfg_3_1'
 local owned_dll = 'C:/Program Files (x86)/Steam/steamapps/common/Lossless Scaling/Lossless.dll'
 local saved_options = nil
 
+-- LSFG 4 does most of its work once per source frame and almost none per
+-- generated frame: dearer than 3.1 at x2, cheaper from about x4 on. The choice
+-- is kept in script-opts/jub_lsfg.conf. An older Lossless Scaling without
+-- LSFG 4 makes the renderer use 3.1 by itself.
+local version = '4'
+local function version_file()
+    return mp.command_native({'expand-path', '~~/script-opts/jub_lsfg.conf'})
+end
+do
+    local file = io.open(version_file(), 'r')
+    if file then
+        local value = file:read('*a'):match('version=([%d%.]+)')
+        if value == '4' or value == '3.1' then version = value end
+        file:close()
+    end
+end
+
 local function checked_set(name, value)
     local ok, err
     if name == 'vo' then ok, err = mp.set_property(name, value)
@@ -24,6 +41,14 @@ end
 
 local function native_supported()
     return mp.get_property_native('option-info/lsfg-enable') ~= nil
+end
+
+local function version_supported()
+    return mp.get_property_native('option-info/lsfg-version') ~= nil
+end
+
+local function version_name()
+    return 'LSFG ' .. (version_supported() and version or '3.1')
 end
 
 local function same_value(first, second)
@@ -84,6 +109,7 @@ local function configure_native(mode, filters)
     checked_set('lsfg-multiplier', tostring(mode))
     checked_set('lsfg-flow-scale', auto_flow_scale())
     checked_set('lsfg-performance-mode', 'quality')
+    if version_supported() then checked_set('lsfg-version', version) end
     checked_set('lsfg-processing-res', 'video')
     checked_set('lsfg-strict', true)
     if not same_value(mp.get_property_native('vf'),filters) then checked_set('vf',filters) end
@@ -164,7 +190,7 @@ local function select_mode(value)
     -- model and re-rendering sources: a visible 2-3 refresh hitch.
     if native and saved_options and mode ~= 1 and mp.get_property_native('lsfg-enable') and
         tostring(mp.get_property_native('lsfg-multiplier')) == tostring(mode) then
-        mp.osd_message('LSFG ' .. mode_label(mode) .. ' is already on', 2)
+        mp.osd_message(version_name() .. ' ' .. mode_label(mode) .. ' is already on', 2)
         return
     end
     local ok, err = pcall(function()
@@ -186,10 +212,37 @@ local function select_mode(value)
         return
     end
     mp.osd_message(mode == 1 and 'LSFG off (original FPS)'
-        or 'LSFG ' .. mode_label(mode) .. (native and '' or ' — VapourSynth compatibility path'), 3)
+        or version_name() .. ' ' .. mode_label(mode) .. (native and '' or ' — VapourSynth compatibility path'), 3)
 end
 
 mp.register_script_message('jub-lsfg-mode', select_mode)
+
+-- "4", "3.1" or "toggle". Applies at once while LSFG is running.
+local function select_version(value)
+    if value == 'toggle' then value = version == '4' and '3.1' or '4' end
+    if value ~= '4' and value ~= '3.1' then return end
+    if not version_supported() then
+        mp.osd_message('This mpv.exe only has LSFG 3.1', 3)
+        return
+    end
+    version = value
+    local file = io.open(version_file(), 'w')
+    if file then file:write('version=' .. version .. '\n'); file:close()
+    else mp.msg.warn('LSFG version choice could not be saved') end
+    if not mp.get_property_native('lsfg-enable') then
+        mp.osd_message(version_name() .. ' selected. Choose x2, x3 or x4 to start it.', 3)
+        return
+    end
+    local ok, err = pcall(checked_set, 'lsfg-version', version)
+    if not ok then
+        mp.msg.error('LSFG version: ' .. tostring(err))
+        mp.osd_message('LSFG could not switch. See the mpv log.', 4)
+        return
+    end
+    local mode = tostring(mp.get_property_native('lsfg-multiplier'))
+    mp.osd_message(version_name() .. ' ' .. mode_label(tonumber(mode) or mode), 3)
+end
+mp.register_script_message('jub-lsfg-version', select_version)
 -- Toggling an upscaler while LSFG is on changes the processed size.
 mp.observe_property('video-out-params', 'native', function()
     if not saved_options or not mp.get_property_native('lsfg-enable') then return end
@@ -275,8 +328,12 @@ local function draw_status()
     end
     local display = number('display-fps')
     local observed = number('estimated-display-fps')
+    local running = current.stats.version
+    if running == nil or running == '' then running = version_supported() and version or '3.1' end
+    if running == '4' then quality = 'quality' end
+    if enabled and version == '4' and version_supported() and running == '3.1' then quality = quality .. ', no LSFG 4 in this Lossless Scaling' end
     local lines = {
-        string.format('LSFG 3.1  %s  %s  %s  flow %s', state,mode,quality,flow and string.format('%.0f%%',flow*100) or 'n/a'),
+        string.format('LSFG %s  %s  %s  %s  flow %s', running,state,mode,quality,flow and string.format('%.0f%%',flow*100) or 'n/a'),
         string.format('Processing %d x %d  |  Sync %s',width,height,mp.get_property('video-sync') or 'n/a'),
         string.format('Renderer output %s unique fps  =  source %s + generated %s',rate_text(total),rate_text(original),rate_text(generated)),
         string.format('Display %s Hz  |  observed %s Hz',display and string.format('%.2f',display) or 'n/a',observed and string.format('%.2f',observed) or 'n/a'),

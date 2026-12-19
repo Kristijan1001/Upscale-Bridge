@@ -66,7 +66,8 @@ if lsfg:
     sys.path.insert(0, lsfg["module_dir"])
     from jub_lsfg import interpolate
     flow = max(0.25, min(1.0, max(video_in.width / clip.width, video_in.height / clip.height)))
-    clip = interpolate(clip, int(lsfg["multiplier"]), dll_path=lsfg["dll_path"], flow=flow)
+    clip = interpolate(clip, int(lsfg["multiplier"]), dll_path=lsfg["dll_path"], flow=flow,
+                       version=lsfg.get("version", "3.1"))
     fps = clip.fps_num / clip.fps_den
 if clip.width % 2 or clip.height % 2:
     raise ValueError("This raw transport requires even output dimensions")

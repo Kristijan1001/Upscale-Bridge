@@ -1,9 +1,12 @@
 #include "framegen.hpp"
 #include <lsfg_3_1.hpp>
+#include "lsfg_dxbc.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -29,6 +32,25 @@ const std::map<std::string,uint32_t> ids={
     {"delta[0]",257},{"delta[1]",263},{"delta[2]",264},{"delta[3]",265},{"delta[4]",266},
     {"delta[5]",258},{"delta[6]",271},{"delta[7]",272},{"delta[8]",273},{"delta[9]",274},
 };
+// Lossless Scaling 3.3 ships LSFG 3.1 as Direct3D bytecode only. Translate it and
+// give every output image the format its texture has, as the old SPIR-V did.
+std::vector<uint8_t> translate(const std::vector<uint8_t>& bytecode,uint32_t id) {
+    char message[160]={};size_t count=0;
+    const std::unique_ptr<uint32_t,decltype(&std::free)> code{
+        lsfg_dxbc_to_spirv(bytecode.data(),bytecode.size(),0,&count,nullptr,message,sizeof(message)),&std::free};
+    if(!code) throw std::runtime_error("Cannot translate LSFG shader "+std::to_string(id)+": "+message);
+    if(id!=256) { // "generate" gets its format in ShaderLibrary::get()
+        const bool r8=id==255 || id==279,rgba16f=id==262 || id==266 || id==274;
+        for(size_t i=5;i<count;) {
+            uint32_t* word=code.get()+i;
+            if((word[0]&65535)==17 && word[1]==56) word[1]=r8?49:1; // extended formats, or plain Shader
+            if((word[0]&65535)==25 && word[7]==2) word[8]=r8?15:rgba16f?2:4;
+            i+=word[0]>>16;
+        }
+    }
+    const auto* bytes=reinterpret_cast<const uint8_t*>(code.get());
+    return {bytes,bytes+count*4};
+}
 }
 ShaderLibrary::ShaderLibrary(const std::string& path) {
     std::ifstream file(path,std::ios::binary|std::ios::ate);
@@ -65,14 +87,17 @@ ShaderLibrary::ShaderLibrary(const std::string& path) {
     auto find=[&](size_t relative,uint32_t id)->uint32_t {
         auto [start,count]=entries(relative);
         for(size_t i=0;i<count;i++) if(u32(data,start+i*8)==id) return u32(data,start+i*8+4);
-        throw std::runtime_error("Owner DLL is missing required LSFG3.1 resources");
+        return 0;
     };
     const uint32_t type=find(0,10);
     if(!(type&0x80000000)) throw std::runtime_error("Owner DLL resource type is malformed");
     for(const auto& [name,id]:ids) {
         const uint32_t resourceId=id+98; // Native FP32 quality SPIR-V bank.
         if(resources.count(resourceId)) continue;
-        const uint32_t item=find(type&0x7fffffff,resourceId);
+        uint32_t item=find(type&0x7fffffff,resourceId);
+        const bool direct3d=!item;
+        if(direct3d) item=find(type&0x7fffffff,id); // same shader, Direct3D bank
+        if(!item) throw std::runtime_error("Owner DLL is missing required LSFG3.1 resources");
         if(!(item&0x80000000)) throw std::runtime_error("Owner DLL resource has no language directory");
         auto [languages,count]=entries(item&0x7fffffff);
         if(!count) throw std::runtime_error("Owner DLL resource has no language");
@@ -81,7 +106,8 @@ ShaderLibrary::ShaderLibrary(const std::string& path) {
         const size_t entry=base+leaf;
         const auto payload=fromRva(u32(data,entry));
         const auto size=u32(data,entry+4); checked(data,payload,size);
-        resources.emplace(resourceId,std::vector<uint8_t>(data.begin()+payload,data.begin()+payload+size));
+        std::vector<uint8_t> code(data.begin()+payload,data.begin()+payload+size);
+        resources.emplace(resourceId,direct3d?translate(code,id):std::move(code));
     }
 }
 std::vector<uint8_t> ShaderLibrary::get(const std::string& name) const {

@@ -1,5 +1,12 @@
 # Local GPU frame generation
 
+**LSFG 4** (since HyperMPV v2.5 and Upscale Bridge v1.0.34): HyperMPV offers it next
+to LSFG 3.1 under **Frame Interpolation > LSFG version**, the Bridge as **LSFG 4
+x2 / x3 / x4** under Motion smoothing. It needs Lossless Scaling 3.3 or newer. The
+desktop player runs the original shaders directly on Direct3D 11; its frames match
+Lossless Scaling's own output pixel for pixel. The tablet's own frame generation
+stays on 3.1. The notes below describe the 3.1 integration it builds on.
+
 The normal PlayKit `mpv.exe` now contains the GPU renderer integration. Open a
 video normally and choose **Frame Interpolation > LSFG 3.1 > x1/x2/x3/x4**.
 There is no separate LSFG player launcher. This is a custom MPV build: replacing

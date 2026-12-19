@@ -1,10 +1,13 @@
-param([string]$Source = 'research/mpv-lsfg-vk', [int]$Jobs = 12, [switch]$SetupOnly)
+param([string]$Source = 'research/mpv-lsfg-vk', [int]$Jobs = 12, [switch]$SetupOnly, [string]$Python = '')
 $ErrorActionPreference='Stop'
 $taskRoot=Split-Path -Parent $PSScriptRoot
 $taskDeps=Join-Path $taskRoot '.private\toolchains\mpv-gpu-deps'
 $taskPrefix=Join-Path $taskDeps 'sysroot\ucrt64'
 $taskCompiler=Join-Path $taskRoot '.private\toolchains\llvm-mingw-20261020-ucrt-x86_64\bin'
-$taskPython='C:\Users\Kristijan1001\AppData\Local\Programs\Python\Python313\python.exe'
+# Any Python 3 works; Meson itself comes from .private\toolchains\mpv-gpu-deps\python.
+$taskPython=$Python
+if(!$taskPython){$taskPython=(@('C:\Tools\python\python.exe')+@(Get-Command python.exe -ErrorAction SilentlyContinue | ForEach-Object Source)) | Where-Object {Test-Path -LiteralPath $_} | Select-Object -First 1}
+if(!$taskPython){throw 'Python 3 was not found. Pass its path with -Python.'}
 $taskNinja='C:\Tools\android-sdk\cmake\3.31.6\bin\ninja.exe'
 $taskBuild=Join-Path $taskRoot '.private\mpv-gpu-build'
 $taskSource=Join-Path $taskRoot $Source
@@ -78,10 +81,11 @@ $taskArgs=@('setup',$taskBuild,$taskSource,'--native-file',(&$taskAsPosix $taskN
 if(Test-Path -LiteralPath (Join-Path $taskBuild 'build.ninja')){$taskArgs += @('--reconfigure','--clearcache')}
 & $taskPython -m mesonbuild.mesonmain @taskArgs
 if($LASTEXITCODE){throw 'MPV Meson setup failed'}
-# Meson's build-options display string must use forward slashes on native Windows.
+# Meson's build-options display string must use forward slashes on native Windows,
+# and must not carry this PC's folders into a published mpv.exe.
 $taskConfig=Join-Path $taskBuild 'config.h'
 $taskConfigText=[IO.File]::ReadAllText($taskConfig)
-$taskNormalizedConfig=[regex]::Replace($taskConfigText,'(?m)^#define CONFIGURATION .*$',{param($m) $m.Value.Replace('\','/')})
+$taskNormalizedConfig=[regex]::Replace($taskConfigText,'(?m)^#define CONFIGURATION .*$',{param($m) ($m.Value.Replace('\','/') -replace " ?'?--native-file=[^'`"]*'?",'')})
 if($taskNormalizedConfig -ne $taskConfigText){[IO.File]::WriteAllText($taskConfig,$taskNormalizedConfig,[Text.UTF8Encoding]::new($false))}
 if($SetupOnly){exit 0}
 & $taskNinja -C $taskBuild -j $Jobs mpv.exe mpv.com
